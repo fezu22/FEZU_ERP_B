@@ -14,7 +14,7 @@ try {
       throw new Error('Set SEED_ADMIN_EMAIL and SEED_ADMIN_PASSWORD in Backend/.env before running the seed command.')
     }
     await User.create({
-      name: 'Fareed Textile Admin',
+      name: 'Fazal Cloth Admin',
       email: env.seedAdminEmail.toLowerCase(),
       passwordHash: await bcrypt.hash(env.seedAdminPassword, 12),
       role: 'admin',
