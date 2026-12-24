@@ -119,6 +119,8 @@ function getProduct(products, item) {
 
 const isSuitPool = (entry) => entry.active !== false && entry.productType !== 'tan' && String(entry.name || '').trim().toLowerCase() === 'suits'
 
+const isBulkSuit = (item) => Boolean(item.bulkItem) || (!item.productId && item.productType !== 'tan' && String(item.name ?? item.productName ?? '').trim().toLowerCase() === 'suits')
+
 function addMovement(database, { productId, type, quantity, referenceId, date, note }) {
   return [...database.stockMovements, record('move', { productId, type, quantity, referenceId, date, note })]
 }
@@ -151,7 +153,7 @@ export function createSale(database, input) {
   }
   const saleItems = saleInputs.map((item) => {
     const quantity = positiveQuantity(item.quantity)
-    const product = item.bulkItem ? allocateBulk(quantity) : item.productId ? getProduct(database.products, item) : database.products.find((entry) => entry.name?.trim().toLowerCase() === String(item.name ?? item.productName ?? '').trim().toLowerCase()) || null
+    const product = isBulkSuit(item) ? allocateBulk(quantity) : item.productId ? getProduct(database.products, item) : database.products.find((entry) => entry.name?.trim().toLowerCase() === String(item.name ?? item.productName ?? '').trim().toLowerCase()) || null
     if (product) {
       const unitPrice = amountOf(item.price ?? item.unitPrice ?? product.salePrice)
       const reserved = Number(product.reservedQuantity || 0)
@@ -812,6 +814,7 @@ export function recordHeldOrder(database, input) {
   const items = input.items.map((item) => {
     const quantity = positiveQuantity(item.quantity)
     if (item.isReturn || item.returnQuantity) return { ...item, lineId: item.lineId || makeId('held-line'), quantity, remainingQuantity: quantity }
+    if (isBulkSuit(item)) return { ...item, bulkItem: true, lineId: item.lineId || makeId('held-line'), productId: null, quantity, remainingQuantity: quantity }
     const product = getProduct(database.products, item)
     return { ...item, lineId: item.lineId || makeId('held-line'), productId: product.id, name: product.name, code: product.code, quantity, remainingQuantity: quantity }
   })
@@ -831,7 +834,7 @@ export function releaseHeldOrder(database, heldId, disposition = 'resumed') {
   const held = database.heldOrders.find((entry) => entry.id === heldId)
   if (!held) throw new Error('Held order could not be found.')
   const products = held.kind === 'quotation' ? database.products : database.products.map((product) => {
-    const quantity = held.items.filter((item) => !item.isReturn && !item.returnQuantity && (item.productId ? item.productId === product.id : legacyHeldItemMatches(database.products, item, product))).reduce((sum, item) => sum + Number(item.remainingQuantity ?? item.quantity), 0)
+    const quantity = held.items.filter((item) => !item.isReturn && !item.returnQuantity && !item.bulkItem && (item.productId ? item.productId === product.id : legacyHeldItemMatches(database.products, item, product))).reduce((sum, item) => sum + Number(item.remainingQuantity ?? item.quantity), 0)
     return quantity ? { ...product, reservedQuantity: Math.max(0, Number(product.reservedQuantity || 0) - quantity) } : product
   })
   const next = { ...database, products, heldOrders: database.heldOrders.filter((entry) => entry.id !== heldId), auditHistory: addAudit(database, `held-order-${disposition}`, held.id, `Held order ${disposition}`) }
@@ -1251,7 +1254,7 @@ export function partialDeliverHeldOrder(database, input) {
     return quantity ? { ...product, reservedQuantity: Math.max(0, Number(product.reservedQuantity || 0) - quantity) } : product
   })
   const remainingItems = held.items.map((item) => {
-    const delivered = deliveredItems.find((entry) => (item.lineId && entry.lineId === item.lineId) || entry.productId === item.productId)
+    const delivered = deliveredItems.find((entry) => (item.lineId && entry.lineId === item.lineId) || (item.productId && entry.productId === item.productId))
     if (!delivered) return item
     return { ...item, remainingQuantity: Number(item.remainingQuantity ?? item.quantity) - delivered.quantity }
   }).filter((item) => Number(item.remainingQuantity ?? item.quantity) > 0)
@@ -1466,6 +1469,7 @@ export function updateSaleBill(database, input) {
       retainedLineIds.add(lineId)
       return { ...original, quantity, price, unitPrice: price, lineTotal: quantity * price * (original.productType === 'tan' ? Number(original.metersPerTan || 0) : 1) }
     }
+    if (isBulkSuit(submitted)) return { lineId: makeId('line'), productId: null, code: '', name: submitted.name || 'Suits', quantity, price, unitPrice: price, unitCostAtSale: 0, productType: 'suit', tanType: '', batchNumber: '', metersPerTan: undefined, lineTotal: money(quantity * price) }
     const product = getProduct(database.products, { productId: submitted.productId })
     return {
       lineId: makeId('line'),
@@ -1513,6 +1517,7 @@ export function updateSaleBill(database, input) {
   for (const item of originalItems) oldByProduct.set(item.productId, (oldByProduct.get(item.productId) || 0) + Number(item.quantity || 0))
   for (const item of items) newByProduct.set(item.productId, (newByProduct.get(item.productId) || 0) + item.quantity)
   for (const [productId, quantity] of newByProduct) {
+    if (!productId) continue
     const product = database.products.find((entry) => entry.id === productId)
     if (!product) throw new Error('A bill product could not be found.')
     if (Number(product.stockQuantity || 0) + (oldByProduct.get(productId) || 0) - Number(product.reservedQuantity || 0) < quantity) throw new Error(`Not enough available stock for ${product.name}.`)

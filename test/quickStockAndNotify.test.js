@@ -42,3 +42,16 @@ test('A total amount that does not divide evenly is fully paid by that amount', 
     assert.deepEqual([record.total, record.due, record.status], [amount, 0, 'paid'])
   }
 })
+
+test('Bulk suits are never blocked by stock when sold from an old draft, held or edited', () => {
+  const database = receive(createEmptyDatabase(), 2, '2026-12-24')
+  const old = createSale(database, { items: [{ name: 'Suits', code: 'Suits', quantity: 50, price: 100 }], payments: { cash: 5000 } })
+  assert.equal(old.record.total, 5000)
+  const edited = runDatabaseCommand(old.database, 'update-sale-bill', { saleId: old.record.id, items: [{ lineId: old.record.items[0].lineId, quantity: 60, price: 100 }, bulk(5, 100)], payments: { cash: 6500 } })
+  assert.equal(edited.record.total, 6500)
+  assert.equal(edited.database.products[0].stockQuantity, 2)
+  const held = runDatabaseCommand(database, 'hold-order', { items: [bulk(50)] })
+  assert.equal(held.database.products[0].reservedQuantity, 0)
+  const released = runDatabaseCommand(held.database, 'release-held-order', { heldId: held.record.id })
+  assert.equal(released.database.products[0].reservedQuantity, 0)
+})
