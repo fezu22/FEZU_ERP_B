@@ -161,12 +161,12 @@ export function createSale(database, input) {
       if (product.productType === 'tan' && (!(Number(product.metersPerTan) > 0) || !(Number(product.salePricePerMeter) >= 0))) throw new Error('Tan stock is missing valid length or price details.')
       const tan = product.productType === 'tan'
       const lineTotal = money(tan ? quantity * Number(product.metersPerTan) * unitPrice : quantity * unitPrice)
-      return { lineId: makeId('line'), productId: product.id, code: product.code ?? '', name: product.name, productType: tan ? 'tan' : 'suit', tanType: product.tanType || '', batchNumber: product.batchNumber || '', metersPerTan: tan ? Number(product.metersPerTan) : undefined, quantity, price: unitPrice, unitPrice, unitCostAtSale: Number(product.averageCost || 0), lineTotal }
+      return { lineId: makeId('line'), ...(isBulkSuit(item) ? { bulkItem: true } : {}), productId: product.id, code: product.code ?? '', name: product.name, productType: tan ? 'tan' : 'suit', tanType: product.tanType || '', batchNumber: product.batchNumber || '', metersPerTan: tan ? Number(product.metersPerTan) : undefined, quantity, price: unitPrice, unitPrice, unitCostAtSale: Number(product.averageCost || 0), lineTotal }
     }
     const unitPrice = amountOf(item.price ?? item.unitPrice ?? 0)
     const lineTotal = money(quantity * unitPrice)
     const bulkName = item.name || item.productName || 'Suits'
-    return { lineId: makeId('line'), productId: null, code: item.code || '', name: bulkName, productType: 'suit', tanType: '', batchNumber: '', metersPerTan: undefined, quantity, price: unitPrice, unitPrice, unitCostAtSale: 0, lineTotal }
+    return { lineId: makeId('line'), ...(isBulkSuit(item) ? { bulkItem: true } : {}), productId: null, code: item.code || '', name: bulkName, productType: 'suit', tanType: '', batchNumber: '', metersPerTan: undefined, quantity, price: unitPrice, unitPrice, unitCostAtSale: 0, lineTotal }
   })
   const subtotal = saleItems.reduce((sum, item) => sum + item.lineTotal, 0)
   for (const product of database.products) {
@@ -1469,7 +1469,7 @@ export function updateSaleBill(database, input) {
       retainedLineIds.add(lineId)
       return { ...original, quantity, price, unitPrice: price, lineTotal: quantity * price * (original.productType === 'tan' ? Number(original.metersPerTan || 0) : 1) }
     }
-    if (isBulkSuit(submitted)) return { lineId: makeId('line'), productId: null, code: '', name: submitted.name || 'Suits', quantity, price, unitPrice: price, unitCostAtSale: 0, productType: 'suit', tanType: '', batchNumber: '', metersPerTan: undefined, lineTotal: money(quantity * price) }
+    if (isBulkSuit(submitted)) return { lineId: makeId('line'), bulkItem: true, productId: null, code: '', name: submitted.name || 'Suits', quantity, price, unitPrice: price, unitCostAtSale: 0, productType: 'suit', tanType: '', batchNumber: '', metersPerTan: undefined, lineTotal: money(quantity * price) }
     const product = getProduct(database.products, { productId: submitted.productId })
     return {
       lineId: makeId('line'),
