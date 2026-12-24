@@ -274,6 +274,31 @@ function generateStatementPDF(customer, transactions, shopName) {
   })
 }
 
+export function receivedPayments(command, record, database) {
+  if (command === 'account-payment') return record.type === 'customer-payment' ? [record] : []
+  if (command === 'bulk-recovery') return record
+  if (command === 'installment-payment') return (database.payments || []).filter((entry) => entry.referenceId === record.id).slice(0, 1)
+  return []
+}
+
+async function sendPaymentReceived(userId, payment, database, shopName) {
+  const customer = database.customers.find((entry) => entry.id === payment.customerId)
+  if (!customer) return
+  const normalized = normalizeWhatsAppNumber(customer.phone || customer.mobile || customer.whatsapp || '')
+  if (!normalized) {
+    console.warn(`WhatsApp payment notification skipped: customer ${customer.id} has no valid phone number.`)
+    return
+  }
+  await whatsappService.sendTextMessage(userId, normalized, buildPaymentReceivedMessage(payment, customer, shopName))
+  const transactions = buildTransactions(
+    (database.sales || []).filter((entry) => entry.customerId === customer.id),
+    (database.payments || []).filter((entry) => entry.customerId === customer.id && entry.type === 'customer-payment')
+  )
+  const pdfBuffer = await generateStatementPDF(customer, transactions, shopName)
+  const fileName = `Statement_${customer.name.replace(/[^a-zA-Z0-9]/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`
+  await whatsappService.sendDocument(userId, normalized, pdfBuffer, fileName)
+}
+
 export async function sendCustomerWhatsAppNotification(command, record, actor) {
   try {
     if (!actor?._id) return
@@ -317,22 +342,12 @@ export async function sendCustomerWhatsAppNotification(command, record, actor) {
     }
 
     // 3. Payment received
-    if (command === 'account-payment' && record.type === 'customer-payment') {
-      const customer = database.customers.find((c) => c.id === record.customerId)
-      if (!customer) return
-      const phone = customer.phone || customer.mobile || customer.whatsapp || ''
-      const normalized = normalizeWhatsAppNumber(phone)
-      if (!normalized) return
-      const message = buildPaymentReceivedMessage(record, customer, shopName)
-      await whatsappService.sendTextMessage(userId, normalized, message)
-      const transactions = buildTransactions(
-        (database.sales || []).filter((s) => s.customerId === record.customerId),
-        (database.payments || []).filter((p) => p.customerId === record.customerId && p.type === 'customer-payment')
-      )
-      const pdfBuffer = await generateStatementPDF(customer, transactions, shopName)
-      const fileName = `Statement_${customer.name.replace(/[^a-zA-Z0-9]/g, '_')}_${String(new Date().toISOString()).slice(0, 10)}.pdf`
-      await whatsappService.sendDocument(userId, normalized, pdfBuffer, fileName)
-      return
+    for (const payment of receivedPayments(command, record, database)) {
+      try {
+        await sendPaymentReceived(userId, payment, database, shopName)
+      } catch (error) {
+        console.error(`WhatsApp payment notification failed for customer ${payment.customerId}:`, error.message)
+      }
     }
   } catch (error) {
     console.error('WhatsApp customer notification failed:', error.message)

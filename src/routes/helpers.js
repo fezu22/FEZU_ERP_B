@@ -11,10 +11,10 @@ export function mutate(command, { status = 201, input } = {}) {
   return asyncHandler(async (req, res) => {
     const payload = input ? input(req) : req.body || {}
     const record = await runCommand(command, payload, req.user)
+    void sendCustomerWhatsAppNotification(command, record, req.user)
     try {
       await createActivityNotifications(command, record, req.user)
       await createStockLevelNotifications(command, record, req.user)
-      sendCustomerWhatsAppNotification(command, record, req.user).catch(() => {})
     } catch (error) {
       console.error('Could not persist activity notification:', error.message)
     }

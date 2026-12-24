@@ -117,6 +117,8 @@ function getProduct(products, item) {
   return product
 }
 
+const isSuitPool = (entry) => entry.active !== false && entry.productType !== 'tan' && String(entry.name || '').trim().toLowerCase() === 'suits'
+
 function addMovement(database, { productId, type, quantity, referenceId, date, note }) {
   return [...database.stockMovements, record('move', { productId, type, quantity, referenceId, date, note })]
 }
@@ -131,27 +133,36 @@ function validateSplits(total, payments) {
   const cheque = amountOf(payments?.cheque ?? 0)
   if (cash + bank > total + 0.005) throw new Error('Cash and bank payments cannot exceed the bill total.')
   if (cheque > total + 0.005) throw new Error('Cheque amount cannot exceed the bill total.')
-  return { cash, bank, cheque, credit: Math.max(0, total - cash - bank) }
+  return { cash, bank, cheque, credit: money(Math.max(0, total - cash - bank)) }
 }
 
 export function createSale(database, input) {
   if (!Array.isArray(input.items) || input.items.length === 0) throw new Error('Add at least one item before saving the sale.')
   const saleInputs = input.items.filter((item) => !item.isReturn)
   const returnInputs = input.items.filter((item) => item.isReturn || item.returnQuantity)
+  const bulkAllocated = new Map()
+  const allocateBulk = (quantity) => {
+    const pool = database.products.find((entry) => {
+      const taken = saleInputs.filter((row) => row.productId === entry.id).reduce((sum, row) => sum + Number(row.quantity || 0), bulkAllocated.get(entry.id) || 0)
+      return isSuitPool(entry) && Number(entry.stockQuantity || 0) - Number(entry.reservedQuantity || 0) - taken >= quantity
+    })
+    if (pool) bulkAllocated.set(pool.id, (bulkAllocated.get(pool.id) || 0) + quantity)
+    return pool || null
+  }
   const saleItems = saleInputs.map((item) => {
     const quantity = positiveQuantity(item.quantity)
-    const product = item.productId ? getProduct(database.products, item) : database.products.find((entry) => entry.name?.trim().toLowerCase() === String(item.name ?? item.productName ?? '').trim().toLowerCase()) || null
+    const product = item.bulkItem ? allocateBulk(quantity) : item.productId ? getProduct(database.products, item) : database.products.find((entry) => entry.name?.trim().toLowerCase() === String(item.name ?? item.productName ?? '').trim().toLowerCase()) || null
     if (product) {
       const unitPrice = amountOf(item.price ?? item.unitPrice ?? product.salePrice)
       const reserved = Number(product.reservedQuantity || 0)
       if (Number(product.stockQuantity || 0) - reserved < quantity) throw new Error(`Not enough available stock for ${product.name}.`)
       if (product.productType === 'tan' && (!(Number(product.metersPerTan) > 0) || !(Number(product.salePricePerMeter) >= 0))) throw new Error('Tan stock is missing valid length or price details.')
       const tan = product.productType === 'tan'
-      const lineTotal = tan ? quantity * Number(product.metersPerTan) * unitPrice : quantity * unitPrice
+      const lineTotal = money(tan ? quantity * Number(product.metersPerTan) * unitPrice : quantity * unitPrice)
       return { lineId: makeId('line'), productId: product.id, code: product.code ?? '', name: product.name, productType: tan ? 'tan' : 'suit', tanType: product.tanType || '', batchNumber: product.batchNumber || '', metersPerTan: tan ? Number(product.metersPerTan) : undefined, quantity, price: unitPrice, unitPrice, unitCostAtSale: Number(product.averageCost || 0), lineTotal }
     }
     const unitPrice = amountOf(item.price ?? item.unitPrice ?? 0)
-    const lineTotal = quantity * unitPrice
+    const lineTotal = money(quantity * unitPrice)
     const bulkName = item.name || item.productName || 'Suits'
     return { lineId: makeId('line'), productId: null, code: item.code || '', name: bulkName, productType: 'suit', tanType: '', batchNumber: '', metersPerTan: undefined, quantity, price: unitPrice, unitPrice, unitCostAtSale: 0, lineTotal }
   })
@@ -180,7 +191,7 @@ export function createSale(database, input) {
   const discount = amountOf(input.discount ?? 0)
   if (discount > subtotal) throw new Error('Discount cannot exceed the subtotal.')
   const returnTotal = returnItems.reduce((sum, item) => sum + item.amount, 0)
-  const total = subtotal - discount - returnTotal
+  const total = money(subtotal - discount - returnTotal)
   if (total < 0) throw new Error('Returns cannot exceed the new sale total. Process a cash or khata refund from Customer returns instead.')
   const split = validateSplits(total, input.payments)
   if (split.cash + split.bank + split.cheque > total + 0.005) throw new Error('Combined cash, bank and cheque payments cannot exceed the bill total.')
@@ -329,6 +340,7 @@ export function receivePurchase(database, input) {
       ? products.find((entry) => entry.id === item.productId && sameBatch(entry))
       : products.find((entry) => item.code && entry.code?.toLowerCase() === item.code.toLowerCase() && sameBatch(entry))
     if (!product && item.productName) product = products.find((entry) => entry.name.toLowerCase() === item.productName.toLowerCase() && sameBatch(entry))
+    if (!product && !item.productId && !item.code && isSuitPool({ name: item.productName, productType: item.productType })) product = products.find(isSuitPool)
     if (product) {
       item.productId = product.id
       products = products.map((entry) => entry.id === product.id ? {
@@ -336,7 +348,7 @@ export function receivePurchase(database, input) {
         stockQuantity: Number(entry.stockQuantity || 0) + item.quantity,
         averageCost: ((Number(entry.stockQuantity || 0) * Number(entry.averageCost || 0)) + (item.quantity * item.unitCost)) / (Number(entry.stockQuantity || 0) + item.quantity || 1),
         salePrice: item.salePrice || Number(entry.salePrice || 0),
-        supplierId: supplier.id,
+        supplierId: supplier ? supplier.id : entry.supplierId ?? null,
         batchNumber: purchase.batchNumber,
         purchaseId: purchase.id,
         arrivalDate: purchase.date,
