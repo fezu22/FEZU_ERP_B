@@ -19,6 +19,11 @@ app.use((req, res, next) => {
 })
 app.use(express.json({ limit: '20mb' }))
 
+// Two services must never use one WhatsApp login at the same time. A service that only copies
+// data from MongoDB therefore starts with WHATSAPP_PAUSED=true and opens no connection.
+const paused = process.env.WHATSAPP_PAUSED === 'true'
+if (paused) app.use((_req, res) => res.status(503).json({ error: 'WhatsApp is paused while data is being moved.' }))
+
 app.post('/status', async (req, res) => res.json({ connection: await whatsappService.getStatus(req.body.userId) }))
 app.post('/link', async (req, res) => res.json({ connection: await whatsappService.link(req.body.userId) }))
 app.post('/disconnect', async (req, res) => res.json({ connection: await whatsappService.disconnect(req.body.userId) }))
@@ -35,18 +40,17 @@ app.post('/notify', (req, res) => {
   void sendCustomerWhatsAppNotification(req.body)
   res.status(202).json({ accepted: true })
 })
-if (process.env.MONGODB_URI) {
-  const { copyFromMongo } = await import('./copyFromMongo.js')
-  app.post('/copy-from-mongo', async (_req, res) => res.json(await copyFromMongo()))
-}
 app.use((error, _req, res, _next) => {
   console.error(error.message)
   res.status(500).json({ error: error.message })
 })
 
-// Two services must never use one WhatsApp login at the same time, so a service that is only
-// copying data starts with WHATSAPP_PAUSED=true.
-if (process.env.WHATSAPP_PAUSED !== 'true') {
+if (paused) {
+  const { copyFromMongo } = await import('./copyFromMongo.js')
+  copyFromMongo()
+    .then((result) => console.log('Copied from MongoDB:', JSON.stringify(result)))
+    .catch((error) => console.error('Copy from MongoDB failed:', error.message))
+} else {
   whatsappService.restoreSavedSessions()
     .then((count) => console.log(`Restored ${count} WhatsApp session(s)`))
     .catch((error) => console.error('WhatsApp restore failed:', error.message))

@@ -36,4 +36,4 @@ All business routes require a bearer token and the corresponding user permission
 - WhatsApp service: any Node host that is always on, started with `npm start`. It needs `API_URL` and `INTERNAL_SECRET`.
 - Frontend: set `VITE_API_URL` to the Worker address ending in `/api`.
 
-`whatsapp-service/copyFromMongo.js` is the one-time copy from the old MongoDB database. It only reads MongoDB, and works while `MONGODB_URI` is set on the service and `IMPORT_ENABLED=true` on the Worker. Remove both afterwards.
+`whatsapp-service/copyFromMongo.js` is the one-time copy from the old MongoDB database. It only reads MongoDB, and runs when the service starts with `WHATSAPP_PAUSED=true` and `MONGODB_URI`, while the Worker has `IMPORT_ENABLED=true`. Remove all three afterwards.

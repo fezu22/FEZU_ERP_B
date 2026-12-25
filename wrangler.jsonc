@@ -8,7 +8,7 @@
   "durable_objects": { "bindings": [{ "name": "SHOP", "class_name": "ShopApi" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ShopApi"] }],
   "d1_databases": [
-    { "binding": "DB", "database_name": "fezu-erp", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+    { "binding": "DB", "database_name": "fezu-erp", "database_id": "8cdf9c05-56af-4664-9988-773d4e711315", "migrations_dir": "migrations" }
   ],
   // Cheque reminders fall due at midnight in Karachi, which is always on the hour.
   "triggers": { "crons": ["1 * * * *"] },
