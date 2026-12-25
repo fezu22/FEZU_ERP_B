@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { businessDateString } from '../src/domain/businessLogic.js'
+import { businessDateString, calculateAccountLedger } from '../src/domain/businessLogic.js'
 import { createActivityNotifications, deliverDueNotifications } from '../src/domain/notifications.js'
 import { countNotifications, findNotifications } from '../src/models/Notification.js'
 import { createUser, findUserByEmail } from '../src/models/User.js'
@@ -75,4 +75,21 @@ test('Users and notifications work from SQL and an event is announced once', asy
   assert.ok(overdue.deliveredAt)
   await createActivityNotifications('cheque-status', { ...cheque, status: 'Cleared' }, user)
   assert.equal(await countNotifications("related_id = 'cheque-1' AND related_type = 'cheque-reminder' AND archived_at IS NULL", []), 0)
+})
+
+test('A balance entry changes what the customer owes once and stays in the ledger', async () => {
+  useTestDatabase()
+  const customer = await runCommand('create-customer', { name: 'Ledger', phone: '03001234567' })
+  const entry = { customerId: customer.id, amount: 20000, direction: 'debit', date: '2026-12-25', reason: 'Old balance', idempotencyKey: 'one' }
+  const saved = await runCommand('balance-adjustment', entry)
+  assert.equal((await runCommand('balance-adjustment', entry)).id, saved.id)
+  await runCommand('balance-adjustment', { ...entry, amount: 5000, direction: 'credit', idempotencyKey: 'two' })
+  const database = await reload()
+  assert.equal(database.customers[0].balance, 15000)
+  const ledger = calculateAccountLedger(database, 'customer', customer.id)
+  assert.equal(ledger.calculatedBalance, 15000)
+  assert.deepEqual(ledger.entries.map((row) => row.reason), ['Old balance', 'Old balance'])
+  for (const bad of [{ amount: 0 }, { direction: 'up' }, { reason: ' ' }, { customerId: 'none' }]) {
+    await assert.rejects(runCommand('balance-adjustment', { ...entry, idempotencyKey: 'bad', ...bad }))
+  }
 })

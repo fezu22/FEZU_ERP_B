@@ -15,6 +15,7 @@ const collectionPermissions = {
   returns: ['returns', 'customers', 'reports'],
   supplierReturns: ['stock', 'suppliers', 'reports'],
   payments: ['customers', 'suppliers', 'finance', 'reports', 'dailyClosing'],
+  accountAdjustments: ['customers', 'reports'],
   cheques: ['cheques', 'customers', 'suppliers', 'finance', 'reports'],
   expenses: ['finance', 'reports', 'dailyClosing'],
   heldOrders: ['orders'],

@@ -15,6 +15,7 @@ export function createEmptyDatabase() {
     returns: [],
     supplierReturns: [],
     payments: [],
+    accountAdjustments: [],
     cheques: [],
     expenses: [],
     heldOrders: [],
@@ -610,6 +611,7 @@ export function runDatabaseCommand(database, command, input = {}, context = {}) 
     case 'customer-return': return processCustomerReturn(database, input)
     case 'supplier-return': return processSupplierReturn(database, input)
     case 'account-payment': return recordAccountPayment(database, input)
+    case 'balance-adjustment': return recordBalanceAdjustment(database, input)
     case 'expense': return recordExpense(database, input)
     case 'cheque-status': return updateChequeStatus(database, input.chequeId, input.status, { actor: context.actor, remarks: input.remarks, bounceDate: input.bounceDate, bounceReason: input.bounceReason, bankCharges: input.bankCharges })
     case 'cheque-details': return updateChequeDetails(database, input, context.actor)
@@ -702,6 +704,28 @@ export function processSupplierReturn(database, input) {
   const stockMovements = addMovement(database, { productId: product.id, type: 'supplier-return', quantity: -quantity, referenceId: result.id, date: result.date, note: `${result.batchNumber}${input.reason ? ` · ${input.reason}` : ''}` })
   const next = { ...database, products, suppliers, supplierReturns: [result, ...database.supplierReturns], stockMovements, auditHistory: addAudit(database, 'supplier-return', result.id, `Return linked to receiving ${result.batchNumber}`) }
   return { database: next, record: result }
+}
+
+// A correction to a customer's khata that is neither a bill nor a payment.
+export function recordBalanceAdjustment(database, input) {
+  const customer = database.customers.find((entry) => entry.id === input.customerId)
+  if (!customer) throw new Error('The customer account could not be found.')
+  const idempotencyKey = String(input.idempotencyKey || '')
+  const saved = idempotencyKey && database.accountAdjustments.find((entry) => entry.idempotencyKey === idempotencyKey && entry.customerId === customer.id)
+  if (saved) return { database, record: saved }
+  const amount = amountOf(input.amount)
+  if (!amount) throw new Error('Enter an amount greater than zero.')
+  if (!['debit', 'credit'].includes(input.direction)) throw new Error('Choose whether this entry adds to or reduces the amount due.')
+  const reason = String(input.reason || '').trim()
+  if (!reason) throw new Error('Explain why you are adding this balance entry.')
+  const adjustment = record('balance-adjustment', { customerId: customer.id, amount, direction: input.direction, reason, date: dateOf(input.date), idempotencyKey })
+  const next = {
+    ...database,
+    customers: updateBalance(database.customers, customer.id, input.direction === 'debit' ? amount : -amount),
+    accountAdjustments: [adjustment, ...database.accountAdjustments],
+    auditHistory: addAudit(database, 'customer-balance-adjustment', adjustment.id, `Balance entry of Rs. ${amount} ${input.direction === 'debit' ? 'added to' : 'taken off'} ${customer.name}: ${reason}`),
+  }
+  return { database: next, record: adjustment }
 }
 
 export function recordAccountPayment(database, input) {
@@ -1067,6 +1091,7 @@ export function calculateAccountLedger(database, accountType, accountId) {
       ? database.sales.filter((sale) => sale.customerId === account.id).map((sale) => ({ id: sale.id, date: sale.date, title: `Sale ${sale.number || ''}`.trim(), amount: Number(sale.total || 0), direction: 'debit' }))
       : database.purchases.filter((purchase) => purchase.supplierId === account.id).map((purchase) => ({ id: purchase.id, date: purchase.date, title: `Stock purchase · ${receivingLabel(purchase)}`, batchNumber: receivingLabel(purchase), amount: Number(purchase.total || 0), direction: 'debit' }))),
     ...database.payments.filter((payment) => payment[isCustomer ? 'customerId' : 'supplierId'] === account.id).map((payment) => ({ id: payment.id, date: payment.date, title: `${payment.method} ${payment.type === 'cheque-reversal' ? 'returned' : 'payment'}`, amount: Number(payment.amount || 0), direction: payment.type === 'cheque-reversal' ? 'debit' : 'credit' })),
+    ...(isCustomer ? database.accountAdjustments.filter((entry) => entry.customerId === account.id).map((entry) => ({ id: entry.id, date: entry.date, title: entry.direction === 'debit' ? 'Balance increased' : 'Balance reduced', reason: entry.reason, note: entry.reason, amount: Number(entry.amount || 0), direction: entry.direction })) : []),
     ...(isCustomer
       ? database.returns.filter((entry) => entry.customerId === account.id && entry.refundType !== 'sale-adjustment').map((entry) => ({ id: entry.id, date: entry.date, title: entry.refundType === 'cash' ? `Cash refund · ${entry.itemName}` : `Khata return · ${entry.itemName}`, amount: Number(entry.amount || 0), direction: entry.refundType === 'cash' ? 'memo' : 'credit' }))
       : database.supplierReturns.filter((entry) => entry.supplierId === account.id).map((entry) => ({ id: entry.id, date: entry.date, title: `Return · ${entry.itemName}`, amount: Number(entry.amount || 0), direction: 'credit' }))),
@@ -1095,7 +1120,7 @@ export function validateBackup(data) {
   }
   if (!data || typeof data !== 'object' || data.version !== APP_DB_VERSION) throw new Error('Unsupported or invalid application backup.')
   const database = createEmptyDatabase()
-  const additiveCollections = new Set(['bankAccounts', 'bankTransactions', 'bankBalanceRecords'])
+  const additiveCollections = new Set(['accountAdjustments', 'bankAccounts', 'bankTransactions', 'bankBalanceRecords'])
   for (const key of Object.keys(database)) {
     if (Array.isArray(database[key])) {
       if (!Array.isArray(data[key]) && !additiveCollections.has(key)) throw new Error(`Backup is missing a valid ${key} collection.`)
@@ -1147,6 +1172,7 @@ function validateRelationships(database) {
     assertReference('suppliers', entry.supplierId, 'supplier return/supplier relationship')
     assertReference('products', entry.productId, 'supplier return/product relationship')
   }
+  for (const entry of database.accountAdjustments) assertReference('customers', entry.customerId, 'balance entry/customer relationship')
   for (const entry of database.payments) {
     assertReference('customers', entry.customerId, 'payment/customer relationship')
     assertReference('suppliers', entry.supplierId, 'payment/supplier relationship')
