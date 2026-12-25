@@ -4,9 +4,10 @@ Read `README.md` for structure and local setup. The website is GitHub `fezu22/FE
 
 ## Live
 - Cloudflare Worker `fezu-erp-api`, D1 database `fezu-erp`, one Durable Object `ShopApi` that also holds the WhatsApp connection.
+- The newest server code is on branch `main-eyx4uw`; merge it into `main` before starting new work from `main`.
 - Go live: `npm test`, then `npx wrangler login` once, then `npm run deploy`. Pushing to GitHub does not deploy the server.
 - The secrets `JWT_SECRET` and `INTERNAL_SECRET` are already on the Worker. Do not replace them: a new `JWT_SECRET` signs everyone out.
-- The old code can keep answering for about a minute after a deploy. Then check `/api/health` and that WhatsApp is still connected in the app.
+- The old code can keep answering for several minutes after a deploy (six were seen once). Then check `/api/health` and that WhatsApp is still connected in the app.
 - `docedit` and `docedit-db` in the same Cloudflare account belong to something else. Leave them alone.
 
 ## Code
