@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createEmptyDatabase, createSale, receivePurchase, runDatabaseCommand } from '../src/domain/businessLogic.js'
+import { calculateBusinessTotals, createEmptyDatabase, createSale, financialPeriodDatabase, receivePurchase, runDatabaseCommand, validateBackup } from '../src/domain/businessLogic.js'
 import { receivedPayments } from '../src/services/whatsappNotify.js'
 
 const receive = (database, quantity, date) => receivePurchase(database, { date, items: [{ productName: 'Suits', articleNumber: '', quantity, unitCost: 100, batchNumber: `QUICK-${date}` }], payments: {} }).database
@@ -15,13 +15,30 @@ test('Quick deliveries add to the existing suits, on the same day or a later one
   assert.equal(receive(database, 3, '2026-12-24').products[0].stockQuantity, 2005)
 })
 
-test('A total amount bill reduces suit stock and still saves when stock is short', () => {
+test('A total amount bill never touches received stock', () => {
   const database = receive(createEmptyDatabase(), 10, '2026-12-24')
-  assert.equal(sell(database, [bulk(4)]).database.products[0].stockQuantity, 6)
-  const short = sell(database, [bulk(50)])
-  assert.equal(short.record.total, 10000)
-  assert.equal(short.database.products[0].stockQuantity, 10)
-  assert.equal(sell(database, [bulk(6), bulk(6, 300)]).database.products[0].stockQuantity, 4)
+  for (const quantity of [4, 50]) {
+    const sold = sell(database, [bulk(quantity)])
+    assert.equal(sold.record.total, quantity * 200)
+    assert.equal(sold.record.items[0].productId, null)
+    assert.equal(sold.database.products[0].stockQuantity, 10)
+  }
+})
+
+test('Suits returned as a total come off the bill without touching stock', () => {
+  const database = receive(createEmptyDatabase(), 10, '2026-12-24')
+  database.customers = [{ id: 'a', name: 'A', balance: 0 }]
+  const back = { bulkItem: true, isReturn: true, quantity: 3, returnQuantity: 3, amount: 1000 }
+  const { record, database: next } = createSale(database, { customerId: 'a', items: [bulk(10, 750), back], discount: 500, payments: { cash: 2000 } })
+  assert.deepEqual([record.subtotal, record.returnTotal, record.total, record.due], [7500, 1000, 6000, 4000])
+  assert.deepEqual([next.customers[0].balance, next.products[0].stockQuantity], [4000, 10])
+  assert.deepEqual([next.returns.length, next.returns[0].quantity, next.returns[0].amount, next.returns[0].adjustmentSaleId], [1, 3, 1000, record.id])
+  assert.equal(calculateBusinessTotals(next).netSales, 6000)
+  const period = financialPeriodDatabase(next, record.date, record.date)
+  assert.equal(calculateBusinessTotals(period).netSales, 6000)
+  assert.doesNotThrow(() => validateBackup(JSON.parse(JSON.stringify(next))))
+  assert.throws(() => createSale(database, { customerId: 'a', items: [bulk(1, 500), back] }), /Returns cannot exceed/)
+  assert.throws(() => createSale(database, { customerId: 'a', items: [bulk(10), { ...back, amount: 0 }] }), /total amount of the returned/)
 })
 
 test('Single, bulk and installment payments each yield the customer payments to announce', () => {

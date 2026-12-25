@@ -142,18 +142,10 @@ export function createSale(database, input) {
   if (!Array.isArray(input.items) || input.items.length === 0) throw new Error('Add at least one item before saving the sale.')
   const saleInputs = input.items.filter((item) => !item.isReturn)
   const returnInputs = input.items.filter((item) => item.isReturn || item.returnQuantity)
-  const bulkAllocated = new Map()
-  const allocateBulk = (quantity) => {
-    const pool = database.products.find((entry) => {
-      const taken = saleInputs.filter((row) => row.productId === entry.id).reduce((sum, row) => sum + Number(row.quantity || 0), bulkAllocated.get(entry.id) || 0)
-      return isSuitPool(entry) && Number(entry.stockQuantity || 0) - Number(entry.reservedQuantity || 0) - taken >= quantity
-    })
-    if (pool) bulkAllocated.set(pool.id, (bulkAllocated.get(pool.id) || 0) + quantity)
-    return pool || null
-  }
   const saleItems = saleInputs.map((item) => {
     const quantity = positiveQuantity(item.quantity)
-    const product = isBulkSuit(item) ? allocateBulk(quantity) : item.productId ? getProduct(database.products, item) : database.products.find((entry) => entry.name?.trim().toLowerCase() === String(item.name ?? item.productName ?? '').trim().toLowerCase()) || null
+    // Suits billed as a total are not tied to received stock, so nothing is deducted for them.
+    const product = isBulkSuit(item) ? null : item.productId ? getProduct(database.products, item) : database.products.find((entry) => entry.name?.trim().toLowerCase() === String(item.name ?? item.productName ?? '').trim().toLowerCase()) || null
     if (product) {
       const unitPrice = amountOf(item.price ?? item.unitPrice ?? product.salePrice)
       const reserved = Number(product.reservedQuantity || 0)
@@ -161,7 +153,7 @@ export function createSale(database, input) {
       if (product.productType === 'tan' && (!(Number(product.metersPerTan) > 0) || !(Number(product.salePricePerMeter) >= 0))) throw new Error('Tan stock is missing valid length or price details.')
       const tan = product.productType === 'tan'
       const lineTotal = money(tan ? quantity * Number(product.metersPerTan) * unitPrice : quantity * unitPrice)
-      return { lineId: makeId('line'), ...(isBulkSuit(item) ? { bulkItem: true } : {}), productId: product.id, code: product.code ?? '', name: product.name, productType: tan ? 'tan' : 'suit', tanType: product.tanType || '', batchNumber: product.batchNumber || '', metersPerTan: tan ? Number(product.metersPerTan) : undefined, quantity, price: unitPrice, unitPrice, unitCostAtSale: Number(product.averageCost || 0), lineTotal }
+      return { lineId: makeId('line'), productId: product.id, code: product.code ?? '', name: product.name, productType: tan ? 'tan' : 'suit', tanType: product.tanType || '', batchNumber: product.batchNumber || '', metersPerTan: tan ? Number(product.metersPerTan) : undefined, quantity, price: unitPrice, unitPrice, unitCostAtSale: Number(product.averageCost || 0), lineTotal }
     }
     const unitPrice = amountOf(item.price ?? item.unitPrice ?? 0)
     const lineTotal = money(quantity * unitPrice)
@@ -173,7 +165,14 @@ export function createSale(database, input) {
     const requested = saleItems.filter((item) => item.productId && item.productId === product.id).reduce((sum, item) => sum + item.quantity, 0)
     if (requested > 0 && Number(product.stockQuantity || 0) - Number(product.reservedQuantity || 0) < requested) throw new Error(`Not enough available stock for ${product.name}.`)
   }
-  const returnItems = returnInputs.map((item) => {
+  const isBulkReturn = (item) => Boolean(item.bulkItem) && !item.originalSaleId
+  const bulkReturns = returnInputs.filter(isBulkReturn).map((item) => {
+    const quantity = positiveQuantity(item.returnQuantity ?? item.quantity)
+    const amount = money(item.amount == null ? quantity * Math.abs(Number(item.price)) : amountOf(item.amount))
+    if (!(amount > 0)) throw new Error('Enter the total amount of the returned suits.')
+    return { lineId: makeId('line'), bulkItem: true, productId: null, code: '', name: 'Return · Suits', productType: 'suit', tanType: '', batchNumber: '', quantity, price: -amount / quantity, unitPrice: -amount / quantity, unitCostAtSale: 0, lineTotal: -amount, isReturn: true, returnCondition: 'sellable' }
+  })
+  const returnItems = returnInputs.filter((item) => !isBulkReturn(item)).map((item) => {
     const originalSale = database.sales.find((sale) => sale.id === item.originalSaleId && (!input.customerId || sale.customerId === input.customerId))
     if (!originalSale) throw new Error('Each cart return must be linked to a previous sale for this customer.')
     const originalItem = item.originalSaleLineId
@@ -192,7 +191,7 @@ export function createSale(database, input) {
   }
   const discount = amountOf(input.discount ?? 0)
   if (discount > subtotal) throw new Error('Discount cannot exceed the subtotal.')
-  const returnTotal = returnItems.reduce((sum, item) => sum + item.amount, 0)
+  const returnTotal = returnItems.reduce((sum, item) => sum + item.amount, 0) - bulkReturns.reduce((sum, item) => sum + item.lineTotal, 0)
   const total = money(subtotal - discount - returnTotal)
   if (total < 0) throw new Error('Returns cannot exceed the new sale total. Process a cash or khata refund from Customer returns instead.')
   const split = validateSplits(total, input.payments)
@@ -213,7 +212,7 @@ export function createSale(database, input) {
     customerPhone: input.customerPhone || '',
     customerAddress: input.customerAddress || '',
     padInvoiceNumber: input.padInvoiceNumber || input.paidInvoiceNumber || '',
-    items: [...saleItems, ...returnItems.map(({ originalSale, originalItem, quantity, condition, amount }) => ({ lineId: makeId('line'), productId: originalItem.productId, code: originalItem.code, name: `Return · ${originalItem.name}`, productType: originalItem.productType || 'suit', tanType: originalItem.tanType || '', batchNumber: originalItem.batchNumber || '', metersPerTan: originalItem.metersPerTan, quantity, price: originalItem.productType === 'tan' ? -Number(originalItem.price ?? originalItem.unitPrice ?? 0) : -amount / quantity, unitPrice: originalItem.productType === 'tan' ? -Number(originalItem.unitPrice ?? originalItem.price ?? 0) : -amount / quantity, unitCostAtSale: Number(originalItem.unitCostAtSale || 0), lineTotal: -amount, isReturn: true, returnCondition: condition, originalSaleId: originalSale.id, originalSaleLineId: originalItem.lineId }))],
+    items: [...saleItems, ...returnItems.map(({ originalSale, originalItem, quantity, condition, amount }) => ({ lineId: makeId('line'), productId: originalItem.productId, code: originalItem.code, name: `Return · ${originalItem.name}`, productType: originalItem.productType || 'suit', tanType: originalItem.tanType || '', batchNumber: originalItem.batchNumber || '', metersPerTan: originalItem.metersPerTan, quantity, price: originalItem.productType === 'tan' ? -Number(originalItem.price ?? originalItem.unitPrice ?? 0) : -amount / quantity, unitPrice: originalItem.productType === 'tan' ? -Number(originalItem.unitPrice ?? originalItem.price ?? 0) : -amount / quantity, unitCostAtSale: Number(originalItem.unitCostAtSale || 0), lineTotal: -amount, isReturn: true, returnCondition: condition, originalSaleId: originalSale.id, originalSaleLineId: originalItem.lineId })), ...bulkReturns],
     subtotal,
     discount,
     returnTotal,
@@ -233,7 +232,7 @@ export function createSale(database, input) {
   })
   let stockMovements = database.stockMovements
   for (const item of saleItems) stockMovements = addMovement({ ...database, stockMovements }, { productId: item.productId, type: 'sale', quantity: -item.quantity, referenceId: sale.id, date: sale.date, note: sale.number || 'Sale' })
-  let returnRecords = []
+  let returnRecords = bulkReturns.map((item) => record('return', { saleId: null, saleNumber: sale.number, adjustmentSaleId: sale.id, customerId: sale.customerId, productId: null, lineId: item.lineId, code: '', itemName: 'Suits', productType: 'suit', bulkItem: true, quantity: item.quantity, unitPrice: -item.unitPrice, unitCostAtSale: 0, amount: -item.lineTotal, condition: 'sellable', refundType: 'sale-adjustment', date: sale.date }))
   for (const item of returnItems) {
     const returnRecord = record('return', { saleId: item.originalSale.id, saleNumber: item.originalSale.number, adjustmentSaleId: sale.id, customerId: item.originalSale.customerId, productId: item.originalItem.productId, lineId: item.originalItem.lineId, code: item.originalItem.code, itemName: item.originalItem.name, productType: item.originalItem.productType || 'suit', tanType: item.originalItem.tanType || '', batchNumber: item.originalItem.batchNumber || '', metersPerTan: item.originalItem.metersPerTan, quantity: item.quantity, unitPrice: item.amount / item.quantity, amount: item.amount, condition: item.condition, refundType: 'sale-adjustment', date: sale.date })
     returnRecords.push(returnRecord)
