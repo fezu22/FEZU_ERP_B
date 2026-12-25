@@ -1,6 +1,6 @@
 import { Router } from 'express'
-import { Notification } from '../models/documents.js'
-import { User } from '../models/User.js'
+import { countNotifications, findNotifications, updateNotifications } from '../models/Notification.js'
+import { findUserById, saveUser } from '../models/User.js'
 import { requirePermission } from '../middleware/auth.js'
 import { asyncHandler } from '../middleware/errorHandler.js'
 import { send } from './helpers.js'
@@ -32,10 +32,6 @@ function businessMidnight(value) {
   return new Date(instant.getTime() - (represented - instant.getTime()))
 }
 
-function boundsFor(value) {
-  return { $gte: businessMidnight(value), $lt: businessMidnight(shiftDate(value, 1)) }
-}
-
 notificationsRouter.get('/', asyncHandler(async (req, res) => {
   const recipientId = String(req.user._id)
   const now = new Date()
@@ -43,37 +39,42 @@ notificationsRouter.get('/', asyncHandler(async (req, res) => {
   const tomorrow = shiftDate(today, 1)
   const yesterday = shiftDate(today, -1)
   const filter = String(req.query.filter || 'all')
-  const query = { recipientId, archivedAt: null }
-  if (filter === 'tomorrow') {
-    query.deliveredAt = null
-    query.scheduledAt = boundsFor(tomorrow)
-  } else if (filter === 'upcoming') {
-    query.deliveredAt = null
-    query.scheduledAt = { $gt: now }
-  } else {
-    query.deliveredAt = { $ne: null }
-    if (filter === 'unread') query.readAt = null
-    if (filter === 'today') query.createdAt = boundsFor(today)
-    if (filter === 'yesterday') query.createdAt = boundsFor(yesterday)
-    if (filter === 'history') query.createdAt = { $lt: businessMidnight(yesterday) }
-  }
   if (!['all', 'today', 'tomorrow', 'yesterday', 'upcoming', 'unread', 'history'].includes(filter)) return res.status(400).json({ error: 'Unknown notification filter.' })
-  if (req.query.from || req.query.to) {
-    query.createdAt = {
-      ...(req.query.from ? { $gte: businessMidnight(String(req.query.from)) } : {}),
-      ...(req.query.to ? { $lt: businessMidnight(shiftDate(String(req.query.to), 1)) } : {}),
-    }
+  const conditions = ['recipient_id = ?', 'archived_at IS NULL']
+  const params = [recipientId]
+  const where = (condition, ...values) => {
+    conditions.push(condition)
+    params.push(...values.map((value) => value instanceof Date ? value.toISOString() : value))
   }
+  const onDay = (column, day) => where(`${column} >= ? AND ${column} < ?`, businessMidnight(day), businessMidnight(shiftDate(day, 1)))
+  const dateRange = Boolean(req.query.from || req.query.to)
+  if (filter === 'tomorrow') {
+    where('delivered_at IS NULL')
+    onDay('scheduled_at', tomorrow)
+  } else if (filter === 'upcoming') {
+    where('delivered_at IS NULL')
+    where('scheduled_at > ?', now)
+  } else {
+    where('delivered_at IS NOT NULL')
+    if (filter === 'unread') where('read_at IS NULL')
+    // A chosen date range replaces the range of the tab, as it always has.
+    if (filter === 'today' && !dateRange) onDay('created_at', today)
+    if (filter === 'yesterday' && !dateRange) onDay('created_at', yesterday)
+    if (filter === 'history' && !dateRange) where('created_at < ?', businessMidnight(yesterday))
+  }
+  if (req.query.from) where('created_at >= ?', businessMidnight(String(req.query.from)))
+  if (req.query.to) where('created_at < ?', businessMidnight(shiftDate(String(req.query.to), 1)))
   if (req.query.search) {
-    const escaped = String(req.query.search).slice(0, 120).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    query.$or = [{ title: { $regex: escaped, $options: 'i' } }, { message: { $regex: escaped, $options: 'i' } }]
+    const term = String(req.query.search).slice(0, 120)
+    where('(instr(lower(title), lower(?)) > 0 OR instr(lower(message), lower(?)) > 0)', term, term)
   }
   const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 30))
-  if (req.query.cursor) query.createdAt = { ...(query.createdAt || {}), $lt: new Date(req.query.cursor) }
+  if (req.query.cursor) where('created_at < ?', new Date(req.query.cursor))
+  const query = conditions.join(' AND ')
   const [rows, unreadCount, total] = await Promise.all([
-    Notification.find(query).sort({ createdAt: -1, _id: -1 }).limit(limit + 1).lean(),
-    Notification.countDocuments({ recipientId, archivedAt: null, deliveredAt: { $ne: null }, readAt: null }),
-    Notification.countDocuments(query),
+    findNotifications(query, params, { limit: limit + 1 }),
+    countNotifications('recipient_id = ? AND archived_at IS NULL AND delivered_at IS NOT NULL AND read_at IS NULL', [recipientId]),
+    countNotifications(query, params),
   ])
   const hasMore = rows.length > limit
   if (hasMore) rows.pop()
@@ -81,7 +82,7 @@ notificationsRouter.get('/', asyncHandler(async (req, res) => {
     notifications: rows,
     unreadCount,
     total,
-    nextCursor: hasMore ? rows.at(-1)?.createdAt?.toISOString?.() || rows.at(-1)?.createdAt : null,
+    nextCursor: hasMore ? rows.at(-1).createdAt : null,
     preferences: req.user.notificationPreferences || {},
   })
 }))
@@ -92,25 +93,23 @@ notificationsRouter.patch('/:id', asyncHandler(async (req, res) => {
   else if (req.body?.status === 'unread') changes.readAt = null
   else if (req.body?.status === 'archive') changes.archivedAt = new Date()
   else return res.status(400).json({ error: 'Choose read, unread, or archive.' })
-  const notification = await Notification.findOneAndUpdate(
-    { _id: req.params.id, recipientId: String(req.user._id) },
-    { $set: changes },
-    { new: true },
-  ).lean()
+  const scope = [req.params.id, String(req.user._id)]
+  await updateNotifications(changes, 'id = ? AND recipient_id = ?', scope)
+  const [notification] = await findNotifications('id = ? AND recipient_id = ?', scope)
   if (!notification) return res.status(404).json({ error: 'Notification could not be found.' })
   send(res, notification)
 }))
 
 notificationsRouter.post('/bulk', asyncHandler(async (req, res) => {
-  const ids = Array.isArray(req.body?.ids) ? req.body.ids.slice(0, 100) : []
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids.slice(0, 100).map(String) : []
   const action = req.body?.action
   const changes = action === 'read' ? { readAt: new Date() } : action === 'archive' ? { archivedAt: new Date() } : null
   if (!changes || (!ids.length && action !== 'read')) return res.status(400).json({ error: 'Choose notification IDs and a valid bulk action.' })
-  const scope = { recipientId: String(req.user._id), archivedAt: null }
-  if (ids.length) scope._id = { $in: ids }
-  if (action === 'read') scope.deliveredAt = { $ne: null }
-  const result = await Notification.updateMany(scope, { $set: changes })
-  send(res, { updated: result.modifiedCount })
+  let where = 'recipient_id = ? AND archived_at IS NULL'
+  const params = [String(req.user._id)]
+  if (ids.length) { where += ' AND id IN (SELECT value FROM json_each(?))'; params.push(JSON.stringify(ids)) }
+  if (action === 'read') where += ' AND delivered_at IS NOT NULL'
+  send(res, { updated: await updateNotifications(changes, where, params) })
 }))
 
 notificationsRouter.patch('/preferences/categories', asyncHandler(async (req, res) => {
@@ -120,8 +119,8 @@ notificationsRouter.patch('/preferences/categories', asyncHandler(async (req, re
     .filter((category) => !mandatoryCategories.has(category) && typeof updates[category] === 'boolean')
     .map((category) => [category, updates[category]]))
   if (typeof updates.sound === 'boolean') sanitized.sound = updates.sound
-  const user = await User.findById(req.user._id)
+  const user = await findUserById(req.user._id)
   user.notificationPreferences = { ...(user.notificationPreferences || {}), ...sanitized }
-  await user.save()
+  await saveUser(user)
   send(res, user?.notificationPreferences || {})
 }))

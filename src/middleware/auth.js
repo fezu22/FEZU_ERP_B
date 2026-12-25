@@ -1,6 +1,6 @@
 import jwt from 'jsonwebtoken'
 import { env } from '../config/env.js'
-import { hasPermission, User, publicUser } from '../models/User.js'
+import { findUserById, hasPermission, publicUser } from '../models/User.js'
 
 export function signToken(user) {
   return jwt.sign({ sub: String(user._id), role: user.role }, env.jwtSecret, { expiresIn: env.jwtExpiresIn })
@@ -16,7 +16,7 @@ export async function authRequired(req, res, next) {
       throw error
     }
     const payload = jwt.verify(token, env.jwtSecret)
-    const user = await User.findById(payload.sub)
+    const user = await findUserById(payload.sub)
     if (!user || !user.active) {
       const error = new Error('This user is inactive or missing.')
       error.status = 401

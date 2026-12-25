@@ -1,14 +1,20 @@
 # Fezu ERP Backend
 
+The API runs on Cloudflare Workers and keeps its data in a Cloudflare D1 (SQL) database. WhatsApp needs a connection that stays open all day, so it runs as a small separate Node service.
+
+- `src/worker.js`: entry point. All requests go through one Durable Object near the shop, so saves run one after another and the data stays in memory.
+- `src/store/snapshotStore.js`: loads the data and writes only the rows a save changed, in one transaction.
+- `migrations/`: the SQL tables.
+- `whatsapp-service/`: WhatsApp connection, messages and PDF statements. It stores its login in the same SQL database through `/internal`.
+
 ## Local setup
 
-1. From the `Backend` directory, copy `.env.example` to `.env` and set `MONGODB_URI` to your MongoDB Atlas connection string. Keep the credential only in `Backend/.env`; the database name is configured separately as `kataSys`. Do not put `.env` in `src` or commit it.
-2. Set `JWT_SECRET` to a unique random value of at least 32 characters. Set a private administrator email and a password of at least 12 characters if using the seed command.
-3. Install dependencies with `npm install`.
-4. Create the first administrator with `npm run seed`. The command will not create another user if any account already exists. Alternatively, the first account can be created through `POST /api/auth/register`.
-5. Start the API with `npm run dev` and check `GET /api/health`.
-
-The API defaults to port `5000`; configure the frontend origin with `CORS_ORIGIN`. Never commit `.env` or share the MongoDB credential. If a database credential has been disclosed, rotate it in Atlas before deployment.
+1. `npm install`
+2. Create `.dev.vars` with `JWT_SECRET` (at least 32 characters), `INTERNAL_SECRET` and `WHATSAPP_SERVICE_URL=http://127.0.0.1:5100`.
+3. `npm run db:local`, then `npm run dev`. The API answers on port 8787.
+4. For WhatsApp: `API_URL=http://localhost:8787 INTERNAL_SECRET=<same value> PORT=5100 npm start`.
+5. The first account is created with `POST /api/auth/register`, which only works while there are no users.
+6. `npm test`
 
 ## API groups
 
@@ -24,13 +30,10 @@ The API defaults to port `5000`; configure the frontend origin with `CORS_ORIGIN
 
 All business routes require a bearer token and the corresponding user permission. The health and authentication routes are public.
 
-## GitHub and deployment
+## Deployment
 
-- Commit `.env.example`, but never commit `.env`. `Backend/.gitignore` excludes `.env`.
-- Deploy the `Frontend` directory to Vercel as a Vite frontend.
-- Deploy the `Backend` directory to Render as a Node web service. Use `npm install` as the build command and `npm start` as the start command. The root `server.js` delegates to the implementation in `src/server.js`.
-- In Vercel, set `VITE_API_URL` to the Render service URL ending in `/api` (for example, `https://your-service.onrender.com/api`) and redeploy the frontend. Locally, the Vite development server proxies `/api` to `http://localhost:5000`.
-- Add `MONGODB_URI`, `MONGODB_DB`, `JWT_SECRET`, `NODE_ENV`, and `CORS_ORIGIN` in Render's environment settings. Set `NODE_ENV` to `production`, use a unique JWT secret of at least 32 characters, and set `CORS_ORIGIN` to the deployed Vercel origin. Render supplies `PORT` automatically.
-- Configure MongoDB Atlas network access to allow connections from the Render service.
+- API: set the secrets `JWT_SECRET`, `INTERNAL_SECRET` and `WHATSAPP_SERVICE_URL` on the Worker, run `npx wrangler d1 migrations apply fezu-erp --remote`, then `npm run deploy`. `CORS_ORIGIN` in `wrangler.jsonc` lists the allowed websites.
+- WhatsApp service: any Node host that is always on, started with `npm start`. It needs `API_URL` and `INTERNAL_SECRET`.
+- Frontend: set `VITE_API_URL` to the Worker address ending in `/api`.
 
-The frontend now signs in against this API and loads authorized workspace data. Vercel and Render remain separate services, so `VITE_API_URL` and the Render `CORS_ORIGIN` must both be set to the corresponding deployed origins.
+`whatsapp-service/copyFromMongo.js` is the one-time copy from the old MongoDB database. It only reads MongoDB, and works while `MONGODB_URI` is set on the service and `IMPORT_ENABLED=true` on the Worker. Remove both afterwards.

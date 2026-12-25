@@ -1,5 +1,5 @@
-import { Notification } from '../models/documents.js'
-import { hasPermission, User } from '../models/User.js'
+import { addNotifications, findNotifications, updateNotifications } from '../models/Notification.js'
+import { activeUsers, hasPermission } from '../models/User.js'
 import { getSnapshot } from '../store/snapshotStore.js'
 
 const events = {
@@ -54,20 +54,21 @@ export async function createStockLevelNotifications(command, record, actor) {
     : new Set([record.productId, ...(record.items || []).map((item) => item.productId)].filter(Boolean))
   if (!productIds.size) return
   const products = database.products.filter((product) => productIds.has(product.id))
-  const users = await User.find({ active: true }).select('_id name role permissions notificationPreferences').lean()
+  const users = await activeUsers()
   const notifications = []
+  const archivedIds = []
+  const existing = await findNotifications("related_type = 'stock-level' AND archived_at IS NULL", [])
   const actorId = String(actor._id)
   const threshold = Math.max(0, Number(database.settings?.stockThreshold ?? 10))
   for (const product of products) {
     const quantity = Math.max(0, Number(product.stockQuantity || 0) - Number(product.reservedQuantity || 0))
     const state = stockLevelState(quantity, threshold)
-    const previous = await Notification.find({ relatedType: 'stock-level', relatedId: product.id, archivedAt: null }).sort({ createdAt: -1 }).lean()
+    const previous = existing.filter((notification) => notification.relatedId === product.id)
     if (state === 'normal') {
-      if (previous.length) await Notification.updateMany({ _id: { $in: previous.map(({ _id }) => _id) } }, { $set: { archivedAt: new Date() } })
+      archivedIds.push(...previous.map(({ _id }) => _id))
       continue
     }
-    const stale = previous.filter((notification) => notification.state !== state)
-    if (stale.length) await Notification.updateMany({ _id: { $in: stale.map(({ _id }) => _id) } }, { $set: { archivedAt: new Date() } })
+    archivedIds.push(...previous.filter((notification) => notification.state !== state).map(({ _id }) => _id))
     const isOut = state === 'out'
     for (const user of users) {
       const recipientId = String(user._id)
@@ -93,20 +94,15 @@ export async function createStockLevelNotifications(command, record, actor) {
       })
     }
   }
-  if (notifications.length) await Notification.bulkWrite(notifications.map((notification) => ({
-    updateOne: {
-      filter: { recipientId: notification.recipientId, eventKey: notification.eventKey },
-      update: { $setOnInsert: notification },
-      upsert: true,
-    },
-  })), { ordered: false })
+  if (archivedIds.length) await updateNotifications({ archivedAt: new Date() }, 'id IN (SELECT value FROM json_each(?))', [JSON.stringify(archivedIds)])
+  if (notifications.length) await addNotifications(notifications)
 }
 
 export async function createActivityNotifications(command, record, actor) {
   if (command === 'save-bank-balances' && Array.isArray(record)) {
-    const users = await User.find({ active: true }).select('_id name role permissions').lean()
+    const users = await activeUsers()
     const accountIds = record.map((balance) => balance.accountId)
-    if (accountIds.length) await Notification.updateMany({ relatedType: 'bank-account', relatedId: { $in: accountIds }, category: 'warnings', archivedAt: null }, { $set: { archivedAt: new Date() } })
+    if (accountIds.length) await updateNotifications({ archivedAt: new Date() }, "related_type = 'bank-account' AND category = 'warnings' AND archived_at IS NULL AND related_id IN (SELECT value FROM json_each(?))", [JSON.stringify(accountIds)])
     const discrepancies = record.filter((balance) => Math.abs(Number(balance.difference || 0)) >= 0.01)
     const deliveries = discrepancies.flatMap((balance) => users
       .filter((user) => hasPermission(user, 'notifications', 'view') && (user.role === 'admin' || user.permissions?.admin || user.permissions?.finance))
@@ -125,14 +121,12 @@ export async function createActivityNotifications(command, record, actor) {
         createdAt: new Date(),
         deliveredAt: new Date(),
       })))
-    if (deliveries.length) await Notification.bulkWrite(deliveries.map((notification) => ({
-      updateOne: { filter: { recipientId: notification.recipientId, eventKey: notification.eventKey }, update: { $setOnInsert: notification }, upsert: true },
-    })), { ordered: false })
+    if (deliveries.length) await addNotifications(deliveries)
     return
   }
   const event = describeActivity(command, record)
   if (!event || !record?.id || !actor?._id) return
-  const users = await User.find({ active: true }).select('_id name role permissions notificationPreferences').lean()
+  const users = await activeUsers()
   const actorId = String(actor._id)
   const deliveries = users.filter((user) => {
     const recipientId = String(user._id)
@@ -150,44 +144,34 @@ export async function createActivityNotifications(command, record, actor) {
     deliveredAt: new Date(),
   }))
   if (!deliveries.length) return
-  await Notification.bulkWrite(deliveries.map((notification) => ({
-    updateOne: {
-      filter: { recipientId: notification.recipientId, eventKey: notification.eventKey },
-      update: { $setOnInsert: notification },
-      upsert: true,
-    },
-  })), { ordered: false })
-  if (command === 'create-cheque') await scheduleChequeReminders(record)
+  await addNotifications(deliveries)
+  if (command === 'create-cheque') await addNotifications(chequeReminders(record, users))
   if (command === 'cheque-details') {
-    await Notification.updateMany({ relatedType: 'cheque-reminder', relatedId: record.id, deliveredAt: null, archivedAt: null }, { $set: { archivedAt: new Date() } })
-    if (['Pending', 'Deposited / Presented', 'Under Clearing', 'Rescheduled'].includes(record.status)) await scheduleChequeReminders(record)
+    await updateNotifications({ archivedAt: new Date() }, "related_type = 'cheque-reminder' AND related_id = ? AND delivered_at IS NULL AND archived_at IS NULL", [record.id])
+    if (['Pending', 'Deposited / Presented', 'Under Clearing', 'Rescheduled'].includes(record.status)) await addNotifications(chequeReminders(record, users))
   }
   if (command === 'cheque-status' && !['Pending', 'Deposited / Presented', 'Under Clearing', 'Rescheduled'].includes(record.status)) {
-    const updatedAt = new Date()
-    await Notification.updateMany({ relatedType: 'cheque-reminder', relatedId: record.id, deliveredAt: null, archivedAt: null }, { $set: { archivedAt: updatedAt } })
-    await Notification.updateMany({ relatedType: 'cheque-reminder', relatedId: record.id, deliveredAt: { $ne: null }, archivedAt: null }, {
-      $set: {
-        title: `Cheque ${record.status.toLowerCase()}`,
-        message: `Cheque ${record.number || record.id} worth Rs. ${Number(record.amount || 0).toLocaleString()} was marked ${record.status.toLowerCase()}.`,
-      },
-    })
+    await updateNotifications({ archivedAt: new Date() }, "related_type = 'cheque-reminder' AND related_id = ? AND delivered_at IS NULL AND archived_at IS NULL", [record.id])
+    await updateNotifications({
+      title: `Cheque ${record.status.toLowerCase()}`,
+      message: `Cheque ${record.number || record.id} worth Rs. ${Number(record.amount || 0).toLocaleString()} was marked ${record.status.toLowerCase()}.`,
+    }, "related_type = 'cheque-reminder' AND related_id = ? AND delivered_at IS NOT NULL AND archived_at IS NULL", [record.id])
   }
 }
 
-async function scheduleChequeReminders(cheque, knownUsers = null) {
+function chequeReminders(cheque, users) {
   const dueDate = cheque.expectedClearanceDate || cheque.dueDate
-  if (!dueDate || !['Pending', 'Deposited / Presented', 'Under Clearing', 'Rescheduled'].includes(cheque.status)) return
+  if (!dueDate || !['Pending', 'Deposited / Presented', 'Under Clearing', 'Rescheduled'].includes(cheque.status)) return []
   const dateKey = String(dueDate).slice(0, 10)
   const midnight = new Date(`${dateKey}T00:00:00.000Z`)
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: process.env.BUSINESS_TIMEZONE || 'Asia/Karachi', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(midnight).reduce((result, part) => ({ ...result, [part.type]: part.value }), {})
   const represented = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day), Number(parts.hour), Number(parts.minute), Number(parts.second))
   const baseDate = new Date(midnight.getTime() - (represented - midnight.getTime()))
-  if (Number.isNaN(baseDate.getTime())) return
+  if (Number.isNaN(baseDate.getTime())) return []
   const stages = [
     { key: 'tomorrow', offset: -1, title: 'Cheque due tomorrow', priority: 'important' },
     { key: 'due', offset: 0, title: 'Cheque due today', priority: 'urgent' },
   ]
-  const users = knownUsers || await User.find({ active: true }).select('_id name role permissions').lean()
   const notifications = []
   for (const stage of stages) {
     const scheduledAt = new Date(baseDate)
@@ -215,22 +199,14 @@ async function scheduleChequeReminders(cheque, knownUsers = null) {
       })
     }
   }
-  if (notifications.length) await Notification.bulkWrite(notifications.map((notification) => ({
-    updateOne: {
-      filter: { recipientId: notification.recipientId, eventKey: notification.eventKey },
-      update: { $setOnInsert: notification },
-      upsert: true,
-    },
-  })), { ordered: false })
+  return notifications
 }
 
 export async function deliverDueNotifications(now = new Date()) {
   const database = await getSnapshot()
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: process.env.BUSINESS_TIMEZONE || 'Asia/Karachi' }).format(now)
-  const users = await User.find({ active: true }).select('_id role permissions').lean()
-  for (const cheque of database.cheques || []) {
-    if (['Pending', 'Deposited / Presented', 'Under Clearing', 'Rescheduled'].includes(cheque.status)) await scheduleChequeReminders(cheque, users)
-  }
+  const users = await activeUsers()
+  const upcoming = (database.cheques || []).flatMap((cheque) => chequeReminders(cheque, users))
   const overdue = []
   for (const cheque of database.cheques || []) {
     const dueDate = cheque.expectedClearanceDate || cheque.dueDate
@@ -255,18 +231,10 @@ export async function deliverDueNotifications(now = new Date()) {
       })
     }
   }
-  if (overdue.length) await Notification.bulkWrite(overdue.map((notification) => ({
-    updateOne: {
-      filter: { recipientId: notification.recipientId, eventKey: notification.eventKey },
-      update: { $setOnInsert: notification },
-      upsert: true,
-    },
-  })), { ordered: false })
-  await Notification.updateMany(
-    { relatedType: 'cheque-reminder', relatedId: { $in: (database.cheques || []).filter((cheque) => !['Pending', 'Deposited / Presented', 'Under Clearing', 'Rescheduled'].includes(cheque.status)).map((cheque) => cheque.id) }, deliveredAt: null, archivedAt: null },
-    { $set: { archivedAt: now } },
-  )
-  const due = await Notification.find({ deliveredAt: null, scheduledAt: { $lte: now }, archivedAt: null }).select('_id recipientId')
-  if (!due.length) return
-  await Notification.updateMany({ _id: { $in: due.map(({ _id }) => _id) }, deliveredAt: null }, { $set: { deliveredAt: now } })
+  // Most of these already exist, so only the missing ones are written.
+  const known = new Set((await findNotifications("related_type = 'cheque-reminder'", [])).map((entry) => `${entry.recipientId}|${entry.eventKey}`))
+  await addNotifications([...upcoming, ...overdue].filter((entry) => !known.has(`${entry.recipientId}|${entry.eventKey}`)))
+  const closedIds = (database.cheques || []).filter((cheque) => !['Pending', 'Deposited / Presented', 'Under Clearing', 'Rescheduled'].includes(cheque.status)).map((cheque) => cheque.id)
+  await updateNotifications({ archivedAt: now }, "related_type = 'cheque-reminder' AND delivered_at IS NULL AND archived_at IS NULL AND related_id IN (SELECT value FROM json_each(?))", [JSON.stringify(closedIds)])
+  await updateNotifications({ deliveredAt: now }, 'delivered_at IS NULL AND archived_at IS NULL AND scheduled_at <= ?', [now])
 }

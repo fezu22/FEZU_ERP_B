@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { calculateBusinessTotals, createEmptyDatabase, createSale, financialPeriodDatabase, receivePurchase, runDatabaseCommand, validateBackup } from '../src/domain/businessLogic.js'
-import { receivedPayments } from '../src/services/whatsappNotify.js'
+import { receivedPayments } from '../src/domain/whatsappEvents.js'
 
 const receive = (database, quantity, date) => receivePurchase(database, { date, items: [{ productName: 'Suits', articleNumber: '', quantity, unitCost: 100, batchNumber: `QUICK-${date}` }], payments: {} }).database
 const bulk = (quantity, price = 200) => ({ bulkItem: true, name: 'Suits', code: '', quantity, price })

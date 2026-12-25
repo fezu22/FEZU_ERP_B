@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs'
 import { Router } from 'express'
-import { ALL_PERMISSIONS, User, normalizePermissions, publicUser } from '../models/User.js'
+import { ALL_PERMISSIONS, countActiveAdmins, countUsers, createUser, deleteUser, findUserByEmail, findUserById, listUsers, normalizePermissions, publicUser, saveUser } from '../models/User.js'
 import { authRequired, currentUserPayload, requirePermission, signToken } from '../middleware/auth.js'
 import { asyncHandler } from '../middleware/errorHandler.js'
 import { appendAuditEntry, getSnapshot } from '../store/snapshotStore.js'
@@ -8,12 +8,12 @@ import { appendAuditEntry, getSnapshot } from '../store/snapshotStore.js'
 export const authRouter = Router()
 
 authRouter.get('/bootstrap', asyncHandler(async (_req, res) => {
-  const [userCount, snapshot] = await Promise.all([User.countDocuments(), getSnapshot()])
+  const [userCount, snapshot] = await Promise.all([countUsers(), getSnapshot()])
   res.json({ registrationAvailable: userCount === 0, language: snapshot.settings.language === 'ur' ? 'ur' : 'en' })
 }))
 
 authRouter.post('/register', asyncHandler(async (req, res) => {
-  const count = await User.countDocuments()
+  const count = await countUsers()
   const { name, email, password, role, permissions } = req.body || {}
   if (!name?.trim() || !email?.trim() || !password) {
     const error = new Error('Name, email and password are required.')
@@ -35,7 +35,7 @@ authRouter.post('/register', asyncHandler(async (req, res) => {
     error.status = 400
     throw error
   }
-  const user = await User.create({
+  const user = await createUser({
     name: name.trim(),
     email: email.trim().toLowerCase(),
     passwordHash: await bcrypt.hash(String(password), 10),
@@ -48,8 +48,7 @@ authRouter.post('/register', asyncHandler(async (req, res) => {
 authRouter.post('/login', asyncHandler(async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase()
   const password = String(req.body?.password || '')
-  const escapedEmail = email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const user = await User.findOne({ email: { $regex: `^${escapedEmail}$`, $options: 'i' } })
+  const user = await findUserByEmail(email)
   if (!user || !user.active || !(await bcrypt.compare(password, user.passwordHash))) {
     const error = new Error('Email or password is incorrect.')
     error.status = 401
@@ -69,7 +68,7 @@ authRouter.post('/logout', authRequired, asyncHandler(async (req, res) => {
 }))
 
 authRouter.get('/users', authRequired, requirePermission('admin'), asyncHandler(async (_req, res) => {
-  const users = await User.find().sort({ createdAt: -1 })
+  const users = await listUsers()
   res.json({ data: users.map(publicUser) })
 }))
 
@@ -85,7 +84,7 @@ authRouter.post('/users', authRequired, requirePermission('admin'), asyncHandler
     error.status = 400
     throw error
   }
-  const user = await User.create({
+  const user = await createUser({
     name: name.trim(),
     email: email.trim().toLowerCase(),
     passwordHash: await bcrypt.hash(String(password), 10),
@@ -97,7 +96,7 @@ authRouter.post('/users', authRequired, requirePermission('admin'), asyncHandler
 }))
 
 authRouter.patch('/users/:id', authRequired, requirePermission('admin'), asyncHandler(async (req, res) => {
-  const user = await User.findById(req.params.id)
+  const user = await findUserById(req.params.id)
   if (!user) {
     const error = new Error('User could not be found.')
     error.status = 404
@@ -118,13 +117,13 @@ authRouter.patch('/users/:id', authRequired, requirePermission('admin'), asyncHa
       error.status = 400
       throw error
     }
-    if (await User.countDocuments({ role: 'admin', active: true }) <= 1) {
+    if (await countActiveAdmins() <= 1) {
       const error = new Error('The last active administrator cannot be demoted.')
       error.status = 400
       throw error
     }
   }
-  if (previousRole === 'admin' && user.active && req.body.active === false && await User.countDocuments({ role: 'admin', active: true }) <= 1) {
+  if (previousRole === 'admin' && user.active && req.body.active === false && await countActiveAdmins() <= 1) {
     const error = new Error('The last active administrator cannot be deactivated.')
     error.status = 400
     throw error
@@ -146,7 +145,7 @@ authRouter.patch('/users/:id', authRequired, requirePermission('admin'), asyncHa
   const changedPermissions = [...new Set([...Object.keys(previousPermissions), ...Object.keys(nextPermissions)])]
     .filter((key) => Boolean(previousPermissions[key]) !== Boolean(nextPermissions[key]))
   user.permissions = nextPermissions
-  await user.save()
+  await saveUser(user)
   if (changedPermissions.length || req.body.role != null) {
     await appendAuditEntry({ type: 'user-permissions-updated', referenceId: String(user._id), description: `Access updated for ${user.name}`, details: { changedPermissions, role: user.role } }, req.user).catch((error) => console.error('Could not log permission change:', error.message))
   }
@@ -160,19 +159,19 @@ authRouter.delete('/users/:id', authRequired, requirePermission('admin'), asyncH
     throw error
   }
 
-  const user = await User.findById(req.params.id)
+  const user = await findUserById(req.params.id)
   if (!user) {
     const error = new Error('User could not be found.')
     error.status = 404
     throw error
   }
-  if (user.role === 'admin' && user.active && await User.countDocuments({ role: 'admin', active: true }) <= 1) {
+  if (user.role === 'admin' && user.active && await countActiveAdmins() <= 1) {
     const error = new Error('The last administrator cannot be deleted.')
     error.status = 400
     throw error
   }
 
-  await user.deleteOne()
+  await deleteUser(user._id)
   await appendAuditEntry({ type: 'user-deleted', referenceId: String(user._id), description: `User ${user.name} deleted`, details: { email: user.email, role: user.role } }, req.user).catch((error) => console.error('Could not log user deletion:', error.message))
   res.status(204).end()
 }))

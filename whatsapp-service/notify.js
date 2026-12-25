@@ -2,12 +2,12 @@ import PDFDocument from 'pdfkit'
 import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
 import { whatsappService } from './whatsappService.js'
-import { normalizeWhatsAppNumber } from '../utils/whatsappPhone.js'
-import { getSnapshot } from '../store/snapshotStore.js'
+import { receivedPayments } from '../src/domain/whatsappEvents.js'
+import { normalizeWhatsAppNumber } from '../src/utils/whatsappPhone.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const URDU_FONT = join(__dirname, '..', 'fonts', 'NotoNaskhArabic-Regular.ttf')
-const URDU_FONT_BOLD = join(__dirname, '..', 'fonts', 'NotoNaskhArabic-Bold.ttf')
+const URDU_FONT = join(__dirname, 'fonts', 'NotoNaskhArabic-Regular.ttf')
+const URDU_FONT_BOLD = join(__dirname, 'fonts', 'NotoNaskhArabic-Bold.ttf')
 
 function formatCurrency(value) {
   return `Rs. ${Number(value || 0).toLocaleString()}`
@@ -274,13 +274,6 @@ function generateStatementPDF(customer, transactions, shopName) {
   })
 }
 
-export function receivedPayments(command, record, database) {
-  if (command === 'account-payment') return record.type === 'customer-payment' ? [record] : []
-  if (command === 'bulk-recovery') return record
-  if (command === 'installment-payment') return (database.payments || []).filter((entry) => entry.referenceId === record.id).slice(0, 1)
-  return []
-}
-
 async function sendPaymentReceived(userId, payment, database, shopName) {
   const customer = database.customers.find((entry) => entry.id === payment.customerId)
   if (!customer) return
@@ -299,15 +292,9 @@ async function sendPaymentReceived(userId, payment, database, shopName) {
   await whatsappService.sendDocument(userId, normalized, pdfBuffer, fileName)
 }
 
-export async function sendCustomerWhatsAppNotification(command, record, actor) {
+export async function sendCustomerWhatsAppNotification({ userId, command, record, database }) {
   try {
-    if (!actor?._id) return
-
-    const database = await getSnapshot()
     const settings = database.settings || {}
-    if (settings.whatsappNotifications === false) return
-
-    const userId = String(actor._id)
     const shopName = settings.shopName || 'Fazal Clothes'
 
     // 1. Customer created — welcome message, no PDF

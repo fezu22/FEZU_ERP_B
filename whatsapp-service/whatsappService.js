@@ -2,8 +2,8 @@ import makeWASocket, { DisconnectReason } from '@whiskeysockets/baileys'
 import { Boom } from '@hapi/boom'
 import pino from 'pino'
 import QRCode from 'qrcode'
-import { useMongoAuthState, listSavedWhatsAppUserIds } from './whatsappAuthState.js'
-import { formatWhatsAppJid } from '../utils/whatsappPhone.js'
+import { useStoredAuthState, listSavedWhatsAppUserIds } from './authState.js'
+import { formatWhatsAppJid } from '../src/utils/whatsappPhone.js'
 
 const sessions = new Map()
 
@@ -24,7 +24,7 @@ async function startSession(userId) {
   const entry = { status: 'connecting', qrDataUrl: null, phoneNumber: null, error: null, socket: null, timer: null, auth: null, generation: (current?.generation || 0) + 1 }
   sessions.set(id, entry)
   try {
-    const auth = await useMongoAuthState(id)
+    const auth = await useStoredAuthState(id)
     entry.auth = auth
     const sock = makeWASocket({
       auth: auth.state,
@@ -80,7 +80,7 @@ export const whatsappService = {
     let entry = sessions.get(id)
     if (!entry) {
       try {
-        const auth = await useMongoAuthState(id)
+        const auth = await useStoredAuthState(id)
         if (auth.state.creds.registered) entry = await startSession(id)
       } catch (error) { return { ...publicStatus(null), error: error.message } }
     }
@@ -99,7 +99,7 @@ export const whatsappService = {
       try { await entry.socket?.logout() } catch { try { entry.socket?.end(new Error('Disconnected by user')) } catch { /* already closed */ } }
       try { await entry.auth?.clearState() } catch (error) { console.error('WhatsApp auth cleanup failed:', error.message) }
     } else {
-      try { await (await useMongoAuthState(id)).clearState() } catch (error) { console.error('WhatsApp auth cleanup failed:', error.message) }
+      try { await (await useStoredAuthState(id)).clearState() } catch (error) { console.error('WhatsApp auth cleanup failed:', error.message) }
     }
     return publicStatus(null)
   },
@@ -108,7 +108,7 @@ export const whatsappService = {
     let entry = sessions.get(id)
     if (!entry || (entry.status !== 'connected' && entry.status !== 'connecting')) {
       try {
-        const auth = await useMongoAuthState(id)
+        const auth = await useStoredAuthState(id)
         if (auth.state.creds.registered) {
           console.log(`[WhatsApp] Auto-restoring session for user ${id}`)
           entry = await startSession(id)
@@ -143,7 +143,7 @@ export const whatsappService = {
     try { ids = await listSavedWhatsAppUserIds() } catch (error) { console.error('Could not inspect saved WhatsApp sessions:', error.message); return 0 }
     for (const id of ids) {
       try {
-        const auth = await useMongoAuthState(id)
+        const auth = await useStoredAuthState(id)
         if (!auth.state.creds.registered) continue
         await startSession(id); count += 1
       } catch (error) { console.error(`WhatsApp restore failed for user ${id}:`, error.message) }

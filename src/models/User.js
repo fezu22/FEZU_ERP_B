@@ -1,4 +1,4 @@
-import mongoose from 'mongoose'
+import { all, run } from '../db/client.js'
 
 export const PERMISSION_GROUPS = [
   { key: 'dashboard', label: 'Dashboard', actions: ['view'] },
@@ -34,17 +34,65 @@ function actionKey(module, action) {
   return `${module}${action[0].toUpperCase()}${action.slice(1)}`
 }
 
-const userSchema = new mongoose.Schema({
-  name: { type: String, required: true, trim: true },
-  email: { type: String, required: true, unique: true, lowercase: true, trim: true },
-  passwordHash: { type: String, required: true },
-  role: { type: String, enum: ['admin', 'staff'], default: 'staff' },
-  active: { type: Boolean, default: true },
-  permissions: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
-  notificationPreferences: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
-}, { timestamps: true, versionKey: false })
+// Every request looks its user up, so the short user list is kept in memory. All writes go
+// through this file and the API runs as a single instance, which keeps the copy current.
+let cachedUsers = null
 
-export const User = mongoose.models.User || mongoose.model('User', userSchema, 'users')
+export function clearUserCache() {
+  cachedUsers = null
+}
+
+async function loadUsers() {
+  if (!cachedUsers) {
+    const rows = await all('SELECT * FROM users ORDER BY created_at DESC')
+    cachedUsers = rows.map((row) => ({
+      _id: row.id,
+      id: row.id,
+      name: row.name,
+      email: row.email,
+      passwordHash: row.password_hash,
+      role: row.role,
+      active: Boolean(row.active),
+      permissions: JSON.parse(row.permissions),
+      notificationPreferences: JSON.parse(row.notification_preferences),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }))
+  }
+  return cachedUsers
+}
+
+export const listUsers = async () => structuredClone(await loadUsers())
+export const activeUsers = async () => (await listUsers()).filter((user) => user.active)
+export const findUserById = async (id) => (await listUsers()).find((user) => user._id === String(id)) || null
+export const findUserByEmail = async (email) => (await listUsers()).find((user) => user.email.toLowerCase() === email.toLowerCase()) || null
+export const countUsers = async () => (await loadUsers()).length
+export const countActiveAdmins = async () => (await loadUsers()).filter((user) => user.role === 'admin' && user.active).length
+
+export async function createUser(user) {
+  const id = crypto.randomUUID()
+  await saveUser({ active: true, permissions: {}, notificationPreferences: {}, role: 'staff', createdAt: new Date().toISOString(), ...user, _id: id }, { insert: true })
+  return findUserById(id)
+}
+
+export async function saveUser(user, { insert = false } = {}) {
+  const now = new Date().toISOString()
+  const values = [user.name, user.email, user.passwordHash, user.role, user.active ? 1 : 0, JSON.stringify(user.permissions || {}), JSON.stringify(user.notificationPreferences || {}), now]
+  try {
+    if (insert) await run('INSERT INTO users (name, email, password_hash, role, active, permissions, notification_preferences, updated_at, created_at, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', ...values, user.createdAt, user._id)
+    else await run('UPDATE users SET name = ?, email = ?, password_hash = ?, role = ?, active = ?, permissions = ?, notification_preferences = ?, updated_at = ? WHERE id = ?', ...values, user._id)
+  } catch (error) {
+    if (/UNIQUE constraint failed: users\.email/.test(error.message)) throw new Error('A user with this email already exists.')
+    throw error
+  } finally {
+    clearUserCache()
+  }
+}
+
+export async function deleteUser(id) {
+  await run('DELETE FROM users WHERE id = ?', id)
+  clearUserCache()
+}
 
 export const ALL_PERMISSIONS = {
   sales: true,
@@ -132,7 +180,7 @@ export function hasAnyModulePermission(user, permission) {
 
 export function publicUser(user) {
   if (!user) return null
-  const row = user.toObject ? user.toObject() : user
+  const row = user
   return {
     id: String(row._id),
     name: row.name,

@@ -1,1 +1,1 @@
-import './src/server.js'
+import './whatsapp-service/server.js'

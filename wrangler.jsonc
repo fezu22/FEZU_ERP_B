@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "fezu-erp-api",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "durable_objects": { "bindings": [{ "name": "SHOP", "class_name": "ShopApi" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ShopApi"] }],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "fezu-erp", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+  ],
+  // Cheque reminders fall due at midnight in Karachi, which is always on the hour.
+  "triggers": { "crons": ["1 * * * *"] },
+  "vars": {
+    "CORS_ORIGIN": "https://fezu-rp.pages.dev,https://main-eyx4uw.fezu-rp.pages.dev"
+  }
+  // Secrets: JWT_SECRET, INTERNAL_SECRET, WHATSAPP_SERVICE_URL
+}
