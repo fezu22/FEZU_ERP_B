@@ -8,6 +8,9 @@ import { listSavedWhatsAppUserIds, loadBaileys, useStoredAuthState } from './aut
 const sessions = new Map()
 let linkedIds = null
 
+// SVG, because Cloudflare has nothing to draw a PNG with.
+export const qrImage = async (text) => `data:image/svg+xml;base64,${Buffer.from(await QRCode.toString(text, { type: 'svg', width: 320 })).toString('base64')}`
+
 // Linking by QR code fills in `account` but leaves `registered` false.
 export const isLinked = (creds) => Boolean(creds.registered || creds.account)
 
@@ -47,7 +50,7 @@ async function startSession(userId) {
       if (sessions.get(id) !== entry) return
       if (update.qr) {
         try {
-          entry.qrDataUrl = await QRCode.toDataURL(update.qr)
+          entry.qrDataUrl = await qrImage(update.qr)
           if (sessions.get(id) === entry) { entry.status = 'qr_ready'; entry.error = null }
         } catch (error) {
           entry.status = 'connecting'; entry.error = 'Could not generate WhatsApp QR code.'
