@@ -1,7 +1,7 @@
 import { runInBackground } from '../background.js'
 import { createActivityNotifications, createStockLevelNotifications } from '../domain/notifications.js'
 import { asyncHandler } from '../middleware/errorHandler.js'
-import { sendCustomerWhatsAppNotification } from '../services/whatsappClient.js'
+import { sendCustomerWhatsAppNotification } from '../whatsapp/notify.js'
 import { getSnapshot, runCommand } from '../store/snapshotStore.js'
 
 export function send(res, data, status = 200) {

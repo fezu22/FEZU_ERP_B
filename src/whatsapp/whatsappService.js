@@ -1,11 +1,12 @@
-import makeWASocket, { DisconnectReason } from '@whiskeysockets/baileys'
 import { Boom } from '@hapi/boom'
 import pino from 'pino'
 import QRCode from 'qrcode'
-import { useStoredAuthState, listSavedWhatsAppUserIds } from './authState.js'
-import { formatWhatsAppJid } from '../src/utils/whatsappPhone.js'
+import { keepWorkerAwake } from '../background.js'
+import { formatWhatsAppJid } from '../utils/whatsappPhone.js'
+import { listSavedWhatsAppUserIds, loadBaileys, useStoredAuthState } from './authState.js'
 
 const sessions = new Map()
+let linkedIds = null
 
 // Linking by QR code fills in `account` but leaves `registered` false.
 export const isLinked = (creds) => Boolean(creds.registered || creds.account)
@@ -27,6 +28,7 @@ async function startSession(userId) {
   const entry = { status: 'connecting', qrDataUrl: null, phoneNumber: null, error: null, socket: null, timer: null, auth: null, generation: (current?.generation || 0) + 1 }
   sessions.set(id, entry)
   try {
+    const { default: makeWASocket, DisconnectReason } = await loadBaileys()
     const auth = await useStoredAuthState(id)
     entry.auth = auth
     const sock = makeWASocket({
@@ -34,6 +36,10 @@ async function startSession(userId) {
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false,
       browser: ['FezuERP', 'Chrome', '1.0.0'],
+      // The shop only sends messages. Old chats, groups and channels would only fill the memory.
+      syncFullHistory: false,
+      shouldSyncHistoryMessage: () => false,
+      shouldIgnoreJid: (jid) => /@(g\.us|broadcast|newsletter)$/.test(jid || ''),
     })
     entry.socket = sock
     sock.ev.on('creds.update', () => { void auth.saveCreds().catch((error) => console.error('WhatsApp credential save failed:', error.message)) })
@@ -51,6 +57,8 @@ async function startSession(userId) {
       if (update.connection === 'open') {
         entry.status = 'connected'; entry.qrDataUrl = null; entry.error = null
         console.log('WhatsApp connected')
+        linkedIds?.add(id)
+        keepWorkerAwake()
         entry.phoneNumber = String(sock.user?.id || '').split(':')[0].split('@')[0] || null
       }
       if (update.connection === 'close') {
@@ -59,6 +67,7 @@ async function startSession(userId) {
         console.log(`WhatsApp connection closed (${code})`)
         if (code === DisconnectReason.loggedOut) {
           entry.status = 'not_linked'
+          linkedIds?.delete(id)
           try { await auth.clearState() } catch (error) { console.error('WhatsApp auth cleanup failed:', error.message) }
         } else {
           entry.status = 'not_linked'
@@ -101,6 +110,7 @@ export const whatsappService = {
     if (entry) {
       if (entry.timer) clearTimeout(entry.timer)
       sessions.delete(id)
+      linkedIds?.delete(id)
       try { await entry.socket?.logout() } catch { try { entry.socket?.end(new Error('Disconnected by user')) } catch { /* already closed */ } }
       try { await entry.auth?.clearState() } catch (error) { console.error('WhatsApp auth cleanup failed:', error.message) }
     } else {
@@ -142,24 +152,18 @@ export const whatsappService = {
     if (!jid) throw new Error('A valid WhatsApp recipient number is required.')
     return entry.socket.sendMessage(jid, { document: buffer, mimetype: 'application/pdf', fileName: String(fileName || 'document.pdf'), caption: caption ? String(caption) : undefined })
   },
-  async restoreSavedSessions() {
-    let count = 0
-    let ids = []
-    try { ids = await listSavedWhatsAppUserIds() } catch (error) { console.error('Could not inspect saved WhatsApp sessions:', error.message); return 0 }
-    for (const id of ids) {
-      try {
-        const auth = await useStoredAuthState(id)
-        if (!isLinked(auth.state.creds)) continue
-        await startSession(id); count += 1
-      } catch (error) { console.error(`WhatsApp restore failed for user ${id}:`, error.message) }
+  // Connects every linked account that is not connected. Returns whether there are any.
+  async keepConnected() {
+    if (!linkedIds) {
+      const linked = new Set()
+      for (const id of await listSavedWhatsAppUserIds()) {
+        if (isLinked((await useStoredAuthState(id)).state.creds)) linked.add(id)
+      }
+      linkedIds = linked
     }
-    return count
-  },
-  async shutdown() {
-    for (const [id, entry] of sessions) {
-      if (entry.timer) clearTimeout(entry.timer)
-      sessions.delete(id)
-      try { entry.socket?.end(new Error('Server shutting down')) } catch { /* already closed */ }
+    for (const id of linkedIds) {
+      if (!sessions.get(id)?.timer) await startSession(id)
     }
+    return linkedIds.size > 0
   },
 }

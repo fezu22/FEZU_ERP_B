@@ -1,19 +1,12 @@
 import express from 'express'
-import { callWhatsApp } from '../services/whatsappClient.js'
+import { whatsappService } from '../whatsapp/whatsappService.js'
 
 export const whatsappRouter = express.Router()
 
-const notLinked = (error) => ({ status: 'not_linked', connected: false, qrDataUrl: null, phoneNumber: null, error })
-
-for (const [method, path] of [['get', 'status'], ['post', 'link'], ['post', 'disconnect']]) {
+for (const [method, path, action] of [['get', 'status', 'getStatus'], ['post', 'link', 'link'], ['post', 'disconnect', 'disconnect']]) {
   whatsappRouter[method](`/${path}`, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
-    try {
-      return res.json(await callWhatsApp(`/${path}`, { userId: req.user._id }))
-    } catch (error) {
-      if (path === 'status') return res.json({ connection: notLinked(error.message) })
-      return res.status(503).json({ error: error.message })
-    }
+    res.json({ connection: await whatsappService[action](req.user._id) })
   })
 }
 
@@ -21,8 +14,10 @@ whatsappRouter.post('/send', async (req, res) => {
   const { to, text } = req.body || {}
   if (!to || !text) return res.status(400).json({ error: 'Both "to" and "text" are required.' })
   try {
-    return res.json(await callWhatsApp('/send', { userId: req.user._id, to, text }))
+    await whatsappService.sendTextMessage(req.user._id, to, text)
+    return res.json({ success: true })
   } catch (error) {
-    return res.status(error.status || 503).json({ error: error.message })
+    const status = /not connected/i.test(error.message) ? 503 : /valid/i.test(error.message) ? 400 : 502
+    return res.status(status).json({ error: error.message })
   }
 })

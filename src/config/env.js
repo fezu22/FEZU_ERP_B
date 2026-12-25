@@ -9,7 +9,5 @@ export const env = {
   get corsOrigins() {
     return (process.env.CORS_ORIGIN || 'http://localhost:5173').split(',').map((origin) => origin.trim()).filter(Boolean)
   },
-  get whatsappServiceUrl() { return (process.env.WHATSAPP_SERVICE_URL || '').replace(/\/$/, '') },
   get internalSecret() { return process.env.INTERNAL_SECRET || '' },
-  get importEnabled() { return process.env.IMPORT_ENABLED === 'true' },
 }

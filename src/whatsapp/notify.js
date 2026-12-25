@@ -1,13 +1,11 @@
-import PDFDocument from 'pdfkit'
-import { fileURLToPath } from 'url'
-import { dirname, join } from 'path'
+import { getSnapshot } from '../store/snapshotStore.js'
 import { whatsappService } from './whatsappService.js'
-import { receivedPayments } from '../src/domain/whatsappEvents.js'
-import { normalizeWhatsAppNumber } from '../src/utils/whatsappPhone.js'
+import { receivedPayments, whatsappJob } from '../domain/whatsappEvents.js'
+import { normalizeWhatsAppNumber } from '../utils/whatsappPhone.js'
 
-const __dirname = dirname(fileURLToPath(import.meta.url))
-const URDU_FONT = join(__dirname, 'fonts', 'NotoNaskhArabic-Regular.ttf')
-const URDU_FONT_BOLD = join(__dirname, 'fonts', 'NotoNaskhArabic-Bold.ttf')
+// The Worker hands in the font files.
+let urduFonts = []
+export const setUrduFonts = (...fonts) => { urduFonts = fonts.map((font) => Buffer.from(font)) }
 
 function formatCurrency(value) {
   return `Rs. ${Number(value || 0).toLocaleString()}`
@@ -124,7 +122,11 @@ function formatNum(value) {
   return Number(value || 0).toLocaleString()
 }
 
-function generateStatementPDF(customer, transactions, shopName) {
+export async function generateStatementPDF(customer, transactions, shopName) {
+  const [{ default: PDFDocument, registerStdFonts }, { default: helvetica }, { default: helveticaBold }] = await Promise.all([
+    import('pdfkit'), import('pdfkit/standard-fonts/Helvetica'), import('pdfkit/standard-fonts/HelveticaBold'),
+  ])
+  registerStdFonts?.(helvetica, helveticaBold)
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', margin: 40 })
     const chunks = []
@@ -132,8 +134,8 @@ function generateStatementPDF(customer, transactions, shopName) {
     doc.on('end', () => resolve(Buffer.concat(chunks)))
     doc.on('error', reject)
 
-    doc.registerFont('Urdu', URDU_FONT)
-    doc.registerFont('Urdu-Bold', URDU_FONT_BOLD)
+    doc.registerFont('Urdu', urduFonts[0])
+    doc.registerFont('Urdu-Bold', urduFonts[1])
 
     const balance = Number(customer.balance || 0)
     const pageW = 515
@@ -292,8 +294,12 @@ async function sendPaymentReceived(userId, payment, database, shopName) {
   await whatsappService.sendDocument(userId, normalized, pdfBuffer, fileName)
 }
 
-export async function sendCustomerWhatsAppNotification({ userId, command, record, database }) {
+export async function sendCustomerWhatsAppNotification(command, record, actor) {
+  if (!actor?._id) return
+  const userId = String(actor._id)
   try {
+    const database = whatsappJob(command, record, await getSnapshot())
+    if (!database) return
     const settings = database.settings || {}
     const shopName = settings.shopName || 'Fazal Clothes'
 
