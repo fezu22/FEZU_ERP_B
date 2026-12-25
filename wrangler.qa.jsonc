@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "fezu-erp-api",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  // Makes the WhatsApp library fit for Cloudflare. See the script and src/whatsapp/workerSocket.js.
+  "build": { "command": "node scripts/prepareWhatsApp.mjs" },
+  "alias": { "ws": "./src/whatsapp/workerSocket.js", "baileys-core": "./.generated/baileysCore.js", "better-sqlite3": "./src/whatsapp/unused.js" },
+  // pdfkit looks up a file name with this when it loads.
+  "define": { "import.meta.url": "'file:///worker.js'" },
+  "rules": [{ "type": "Data", "globs": ["**/*.ttf"], "fallthrough": true }],
+  "observability": { "enabled": true },
+  "durable_objects": { "bindings": [{ "name": "SHOP", "class_name": "ShopApi" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ShopApi"] }],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "fezu-erp", "database_id": "8cdf9c05-56af-4664-9988-773d4e711315", "migrations_dir": "migrations" }
+  ],
+  // Cheque reminders fall due at midnight in Karachi, which is always on the hour.
+  "triggers": { "crons": ["1 * * * *"] },
+  "vars": {
+    "CORS_ORIGIN": "http://localhost:5180,https://main-eyx4uw.fezu-rp.pages.dev"
+  }
+  // Secrets: JWT_SECRET, INTERNAL_SECRET
+}

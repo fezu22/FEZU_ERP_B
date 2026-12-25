@@ -62,6 +62,25 @@ authRouter.get('/me', authRequired, (req, res) => {
   res.json({ user: currentUserPayload(req.user) })
 })
 
+authRouter.post('/change-password', authRequired, asyncHandler(async (req, res) => {
+  const { oldPassword, newPassword } = req.body || {}
+  if (!(await bcrypt.compare(String(oldPassword || ''), req.user.passwordHash))) {
+    const error = new Error('Current password is incorrect.')
+    error.status = 400
+    throw error
+  }
+  if (String(newPassword || '').length < 12) {
+    const error = new Error('Password must be at least 12 characters long.')
+    error.status = 400
+    throw error
+  }
+  const user = await findUserById(req.user._id)
+  user.passwordHash = await bcrypt.hash(String(newPassword), 10)
+  await saveUser(user)
+  await appendAuditEntry({ type: 'user-password-updated', referenceId: String(user._id), description: `${user.name} changed their password` }, req.user).catch((error) => console.error('Could not log password change:', error.message))
+  res.json({ ok: true })
+}))
+
 authRouter.post('/logout', authRequired, asyncHandler(async (req, res) => {
   await appendAuditEntry({ type: 'logout', referenceId: String(req.user._id), description: `${req.user.name} signed out` }, req.user)
   res.json({ ok: true })

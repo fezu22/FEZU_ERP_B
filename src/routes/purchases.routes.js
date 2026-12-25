@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import { localDateString } from '../domain/businessLogic.js'
+import { businessDateString } from '../domain/businessLogic.js'
 import { nextReceivingBatch, receivingLabel } from '../domain/receiving.js'
 import { requirePermission } from '../middleware/auth.js'
 import { mutate, readSnapshot, send } from './helpers.js'
@@ -22,7 +22,7 @@ purchasesRouter.get('/', (req, res) => {
 purchasesRouter.get(['/next-batch', '/next-number'], (req, res) => {
   const supplier = req.database.suppliers.find((entry) => entry.id === req.query.supplierId)
   if (!supplier) return res.status(400).json({ error: 'Choose a supplier to preview the receiving Batch Number.' })
-  send(res, nextReceivingBatch(req.database, supplier, String(req.query.date || localDateString())))
+  send(res, nextReceivingBatch(req.database, supplier, String(req.query.date || businessDateString())))
 })
 
 purchasesRouter.get('/:id', (req, res) => {
@@ -32,4 +32,5 @@ purchasesRouter.get('/:id', (req, res) => {
 })
 
 purchasesRouter.post('/', mutate('receive-purchase'))
+purchasesRouter.patch('/:id', mutate('update-purchase', { status: 200, input: (req) => ({ ...req.body, purchaseId: req.params.id }) }))
 purchasesRouter.post('/tan-types', mutate('create-tan-type'))

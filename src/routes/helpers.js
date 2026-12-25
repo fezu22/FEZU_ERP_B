@@ -11,7 +11,9 @@ export function send(res, data, status = 200) {
 export function mutate(command, { status = 201, input } = {}) {
   return asyncHandler(async (req, res) => {
     const payload = input ? input(req) : req.body || {}
-    const record = await runCommand(command, payload, req.user)
+    let unchanged = false
+    const record = await runCommand(command, payload, req.user, () => { unchanged = true })
+    if (unchanged) return send(res, record, status)
     // The record is saved. Nobody at the counter has to wait for the alerts that follow it.
     runInBackground('WhatsApp notification', () => sendCustomerWhatsAppNotification(command, record, req.user))
     runInBackground('Activity notification', async () => {

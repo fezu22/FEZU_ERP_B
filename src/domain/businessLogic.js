@@ -50,19 +50,20 @@ export function saleDayStatus(database, { date = businessDateString(), branchId 
   const records = database.dailyClosings || []
   const openingCompleted = records.some((entry) => entry.date === date && entry.type === 'opening' && recordMatchesBranch(entry, normalizedBranchId))
   const closingCompleted = records.some((entry) => entry.date === date && entry.type === 'closing' && recordMatchesBranch(entry, normalizedBranchId))
-  const reason = !openingCompleted
-    ? "Daily Opening is required before creating a new sale. Please complete today's opening first."
-    : closingCompleted
-      ? 'Daily Closing has already been completed for this business date. New sales are not allowed.'
-      : ''
-  return { date, branchId: normalizedBranchId, openingCompleted, closingCompleted, canCreateSale: !reason, reason }
+  return { date, branchId: normalizedBranchId, openingCompleted, closingCompleted, canCreateSale: true, reason: '' }
 }
-export function assertSaleDayOpen(database, context = {}) {
-  const status = saleDayStatus(database, context)
-  if (!status.canCreateSale) throw new Error(status.reason)
-  return status
+const dateOf = (value) => {
+  if (!value) return businessDateString()
+  const date = String(value).slice(0, 10)
+  const parsed = new Date(`${date}T00:00:00Z`)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) throw new Error('Enter a valid date.')
+  return date
 }
-const dateOf = (value) => value || localDateString()
+const billDate = (value, today) => {
+  const date = value ? dateOf(value) : today
+  if (date > today) throw new Error('The bill date cannot be in the future.')
+  return date
+}
 const amountOf = (value) => {
   const amount = Number(value)
   if (!Number.isFinite(amount) || amount < 0) throw new Error('Amounts must be zero or greater.')
@@ -118,6 +119,16 @@ function getProduct(products, item) {
   return product
 }
 
+// What a returned item is worth after its share of the bill's discount. The website uses the same sum.
+export function returnRefundAmount(sale, item, quantity, alreadyReturned = 0) {
+  const meters = (line) => line.productType === 'tan' ? Number(line.metersPerTan || 0) : 1
+  const price = Number(item.unitPrice ?? item.price ?? 0) * meters(item)
+  const subtotal = Number(sale.subtotal ?? (sale.items || []).filter((line) => !line.isReturn).reduce((sum, line) => sum + Number(line.quantity || 0) * Number(line.unitPrice ?? line.price ?? 0) * meters(line), 0))
+  const unitNet = price * (subtotal > 0 ? Math.max(0, 1 - Number(sale.discount || 0) / subtotal) : 1)
+  const cents = (value) => Math.round((value + Number.EPSILON) * 100)
+  return (cents((alreadyReturned + quantity) * unitNet) - cents(alreadyReturned * unitNet)) / 100
+}
+
 const isSuitPool = (entry) => entry.active !== false && entry.productType !== 'tan' && String(entry.name || '').trim().toLowerCase() === 'suits'
 
 const isBulkSuit = (item) => Boolean(item.bulkItem) || (!item.productId && item.productType !== 'tan' && String(item.name ?? item.productName ?? '').trim().toLowerCase() === 'suits')
@@ -139,7 +150,48 @@ function validateSplits(total, payments) {
   return { cash, bank, cheque, credit: money(Math.max(0, total - cash - bank)) }
 }
 
-export function createSale(database, input) {
+const phoneKey = (value) => String(value || '').replace(/\D/g, '').slice(-10)
+const isWalkInName = (value) => ['', 'walk-in', 'walk-in customer', 'عام گاہک'].includes(String(value || '').trim().toLowerCase())
+
+// The account a bill belongs to. A name typed at the counter becomes a saved customer, so nobody has
+// to leave the bill to add one.
+function resolveSaleCustomer(database, input) {
+  const phone = String(input.customerPhone || '').trim()
+  const address = String(input.customerAddress || '').trim()
+  const useExisting = (customer) => {
+    const filled = { ...customer, phone: customer.phone || phone, address: customer.address || address, active: true }
+    const changed = filled.phone !== (customer.phone || '') || filled.address !== (customer.address || '') || customer.active === false
+    return { database: changed ? { ...database, customers: database.customers.map((entry) => entry.id === customer.id ? filled : entry) } : database, customer: changed ? filled : customer, created: false }
+  }
+  if (input.customerId && input.customerId !== 'walk-in') {
+    const customer = database.customers.find((entry) => entry.id === input.customerId)
+    if (!customer) throw new Error('The selected customer could not be found.')
+    return useExisting(customer)
+  }
+  const typed = isWalkInName(input.customer) ? '' : String(input.customer).trim()
+  const samePhone = (entry) => phoneKey(phone).length >= 7 && phoneKey(entry.phone) === phoneKey(phone)
+  if (!typed) {
+    const matches = database.customers.filter(samePhone)
+    return matches.length === 1 ? useExisting(matches[0]) : { database, customer: null, created: false }
+  }
+  const sameName = (entry, name) => entry.name.trim().toLowerCase() === name.toLowerCase()
+  const named = database.customers.find((entry) => sameName(entry, typed))
+  // Two people can share a name. A different number means a different person.
+  if (named && (!phone || !named.phone || samePhone(named))) return useExisting(named)
+  const name = named ? `${typed} (${phone})` : typed
+  const again = named && database.customers.find((entry) => sameName(entry, name))
+  if (again) return useExisting(again)
+  const added = createAccount(database, 'customer', { name, phone, address })
+  return { database: added.database, customer: added.record, created: true }
+}
+
+export function createSale(original, originalInput) {
+  const idempotencyKey = String(originalInput.idempotencyKey || '')
+  const alreadySaved = idempotencyKey && original.sales.find((entry) => entry.idempotencyKey === idempotencyKey)
+  if (alreadySaved) return { database: original, record: alreadySaved }
+  const resolved = resolveSaleCustomer(original, originalInput)
+  const database = resolved.database
+  const input = { ...originalInput, customerId: resolved.customer?.id || null, customer: resolved.customer?.name || originalInput.customer }
   if (!Array.isArray(input.items) || input.items.length === 0) throw new Error('Add at least one item before saving the sale.')
   const saleInputs = input.items.filter((item) => !item.isReturn)
   const returnInputs = input.items.filter((item) => item.isReturn || item.returnQuantity)
@@ -166,6 +218,17 @@ export function createSale(database, input) {
     const requested = saleItems.filter((item) => item.productId && item.productId === product.id).reduce((sum, item) => sum + item.quantity, 0)
     if (requested > 0 && Number(product.stockQuantity || 0) - Number(product.reservedQuantity || 0) < requested) throw new Error(`Not enough available stock for ${product.name}.`)
   }
+  const oldReturns = returnInputs.filter((item) => item.oldItemReturn).map((item) => {
+    const quantity = positiveQuantity(item.returnQuantity ?? item.quantity)
+    const value = amountOf(item.returnValue ?? Math.abs(Number(item.price)))
+    const name = String(item.name || '').trim()
+    const code = String(item.returnCode || item.code || '').trim()
+    if (!name || !code) throw new Error('Enter the item name and article code of the old item.')
+    if (!(value > 0)) throw new Error('Return value must be a positive amount.')
+    const supplier = database.suppliers.find((entry) => entry.id === item.supplierId)
+    if (!supplier) throw new Error('Choose the supplier of the old item.')
+    return { quantity, value, name, code, supplierId: supplier.id, batchNumber: String(item.batchNumber || '').trim(), cost: amountOf(item.purchaseCost ?? 0), condition: item.returnCondition || 'sellable', reason: String(item.reason || '').trim(), amount: money(quantity * value) }
+  })
   const isBulkReturn = (item) => Boolean(item.bulkItem) && !item.originalSaleId
   const bulkReturns = returnInputs.filter(isBulkReturn).map((item) => {
     const quantity = positiveQuantity(item.returnQuantity ?? item.quantity)
@@ -173,7 +236,7 @@ export function createSale(database, input) {
     if (!(amount > 0)) throw new Error('Enter the total amount of the returned suits.')
     return { lineId: makeId('line'), bulkItem: true, productId: null, code: '', name: 'Return · Suits', productType: 'suit', tanType: '', batchNumber: '', quantity, price: -amount / quantity, unitPrice: -amount / quantity, unitCostAtSale: 0, lineTotal: -amount, isReturn: true, returnCondition: 'sellable' }
   })
-  const returnItems = returnInputs.filter((item) => !isBulkReturn(item)).map((item) => {
+  const returnItems = returnInputs.filter((item) => !isBulkReturn(item) && !item.oldItemReturn).map((item) => {
     const originalSale = database.sales.find((sale) => sale.id === item.originalSaleId && (!input.customerId || sale.customerId === input.customerId))
     if (!originalSale) throw new Error('Each cart return must be linked to a previous sale for this customer.')
     const originalItem = item.originalSaleLineId
@@ -183,7 +246,7 @@ export function createSale(database, input) {
     const quantity = positiveQuantity(item.returnQuantity ?? item.quantity)
     const alreadyReturned = database.returns.filter((entry) => entry.saleId === originalSale.id && (entry.lineId ? entry.lineId === originalItem.lineId : entry.productId === originalItem.productId)).reduce((sum, entry) => sum + Number(entry.quantity || 0), 0)
     if (alreadyReturned + quantity > originalItem.quantity) throw new Error('Return quantity exceeds the amount sold and not yet returned.')
-    return { originalSale, originalItem, quantity, condition: item.returnCondition || 'sellable', amount: quantity * Number(originalItem.unitPrice ?? originalItem.price ?? 0) * (originalItem.productType === 'tan' ? Number(originalItem.metersPerTan || 0) : 1) }
+    return { originalSale, originalItem, quantity, condition: item.returnCondition || 'sellable', amount: returnRefundAmount(originalSale, originalItem, quantity, alreadyReturned) }
   })
   for (let i = 0; i < returnItems.length; i += 1) {
     const current = returnItems.slice(0, i).filter((entry) => entry.originalItem.lineId === returnItems[i].originalItem.lineId && entry.originalSale.id === returnItems[i].originalSale.id).reduce((sum, entry) => sum + entry.quantity, 0)
@@ -192,17 +255,19 @@ export function createSale(database, input) {
   }
   const discount = amountOf(input.discount ?? 0)
   if (discount > subtotal) throw new Error('Discount cannot exceed the subtotal.')
-  const returnTotal = returnItems.reduce((sum, item) => sum + item.amount, 0) - bulkReturns.reduce((sum, item) => sum + item.lineTotal, 0)
+  const returnTotal = returnItems.reduce((sum, item) => sum + item.amount, 0) - bulkReturns.reduce((sum, item) => sum + item.lineTotal, 0) + oldReturns.reduce((sum, item) => sum + item.amount, 0)
   const total = money(subtotal - discount - returnTotal)
   if (total < 0) throw new Error('Returns cannot exceed the new sale total. Process a cash or khata refund from Customer returns instead.')
   const split = validateSplits(total, input.payments)
   if (split.cash + split.bank + split.cheque > total + 0.005) throw new Error('Combined cash, bank and cheque payments cannot exceed the bill total.')
-  if (split.credit > 0 && !input.customerId) throw new Error('Choose a customer before saving a sale with an unpaid balance.')
+  if (split.credit > 0 && !input.customerId) throw new Error('Enter the customer name before saving a bill with an unpaid balance.')
   const bankDetails = split.bank > 0 ? {
     bankName: String(input.bankDetails?.bankName || '').trim(),
     accountNumber: String(input.bankDetails?.accountNumber || '').trim(),
     amount: split.bank,
   } : null
+  const chequeRows = split.cheque > 0 ? (Array.isArray(input.payments?.cheques) ? input.payments.cheques : Array.isArray(input.cheques) ? input.cheques : []).filter((entry) => Number(entry.amount) > 0) : []
+  if (chequeRows.length && Math.abs(chequeRows.reduce((sum, entry) => sum + Number(entry.amount), 0) - split.cheque) > 0.005) throw new Error('Cheque entries must add up to the cheque payment amount.')
   const sale = record('sale', {
     number: input.number || `INV-${String((database.counters?.sale || 0) + 1).padStart(4, '0')}`,
     date: dateOf(input.date),
@@ -210,10 +275,12 @@ export function createSale(database, input) {
     customerId: input.customerId || null,
     customer: input.customer || database.customers.find((entry) => entry.id === input.customerId)?.name || '',
     customerDetails: input.customerDetails || null,
-    customerPhone: input.customerPhone || '',
-    customerAddress: input.customerAddress || '',
+    customerPhone: input.customerPhone || resolved.customer?.phone || '',
+    customerAddress: input.customerAddress || resolved.customer?.address || '',
+    ...(idempotencyKey ? { idempotencyKey } : {}),
+    ...(resolved.created ? { customerCreated: true } : {}),
     padInvoiceNumber: input.padInvoiceNumber || input.paidInvoiceNumber || '',
-    items: [...saleItems, ...returnItems.map(({ originalSale, originalItem, quantity, condition, amount }) => ({ lineId: makeId('line'), productId: originalItem.productId, code: originalItem.code, name: `Return · ${originalItem.name}`, productType: originalItem.productType || 'suit', tanType: originalItem.tanType || '', batchNumber: originalItem.batchNumber || '', metersPerTan: originalItem.metersPerTan, quantity, price: originalItem.productType === 'tan' ? -Number(originalItem.price ?? originalItem.unitPrice ?? 0) : -amount / quantity, unitPrice: originalItem.productType === 'tan' ? -Number(originalItem.unitPrice ?? originalItem.price ?? 0) : -amount / quantity, unitCostAtSale: Number(originalItem.unitCostAtSale || 0), lineTotal: -amount, isReturn: true, returnCondition: condition, originalSaleId: originalSale.id, originalSaleLineId: originalItem.lineId })), ...bulkReturns],
+    items: [...saleItems, ...returnItems.map(({ originalSale, originalItem, quantity, condition, amount }) => ({ lineId: makeId('line'), productId: originalItem.productId, code: originalItem.code, name: `Return · ${originalItem.name}`, productType: originalItem.productType || 'suit', tanType: originalItem.tanType || '', batchNumber: originalItem.batchNumber || '', metersPerTan: originalItem.metersPerTan, quantity, price: -amount / quantity / (originalItem.productType === 'tan' ? Number(originalItem.metersPerTan || 1) : 1), unitPrice: -amount / quantity / (originalItem.productType === 'tan' ? Number(originalItem.metersPerTan || 1) : 1), unitCostAtSale: Number(originalItem.unitCostAtSale || 0), lineTotal: -amount, isReturn: true, returnCondition: condition, originalSaleId: originalSale.id, originalSaleLineId: originalItem.lineId })), ...bulkReturns, ...oldReturns.map((item) => ({ lineId: makeId('line'), productId: null, code: item.code, name: `Return · ${item.name}`, productType: 'suit', tanType: '', batchNumber: item.batchNumber, quantity: item.quantity, price: -item.value, unitPrice: -item.value, unitCostAtSale: item.cost, lineTotal: -item.amount, isReturn: true, oldItemReturn: true, returnCondition: item.condition }))],
     subtotal,
     discount,
     returnTotal,
@@ -239,17 +306,36 @@ export function createSale(database, input) {
     returnRecords.push(returnRecord)
     stockMovements = addMovement({ ...database, stockMovements }, { productId: item.originalItem.productId, type: item.condition === 'sellable' ? 'customer-return' : 'customer-return-defective', quantity: item.quantity, referenceId: returnRecord.id, date: sale.date, note: item.originalSale.number })
   }
+  for (const item of oldReturns) {
+    const sellable = item.condition === 'sellable'
+    const match = products.find((entry) => entry.active !== false && entry.supplierId === item.supplierId && String(entry.code || '').toLowerCase() === item.code.toLowerCase() && String(entry.batchNumber || '') === item.batchNumber)
+    const product = match || record('product', { name: item.name, code: item.code, categoryId: null, stockQuantity: 0, reservedQuantity: 0, defectiveQuantity: 0, averageCost: item.cost, salePrice: item.value, supplierId: item.supplierId, batchNumber: item.batchNumber, rackLocation: '', active: true })
+    const stock = Number(product.stockQuantity || 0)
+    const updated = sellable
+      ? { ...product, stockQuantity: stock + item.quantity, averageCost: (stock * Number(product.averageCost || 0) + item.quantity * item.cost) / (stock + item.quantity) }
+      : { ...product, defectiveQuantity: Number(product.defectiveQuantity || 0) + item.quantity }
+    products = match ? products.map((entry) => entry.id === product.id ? updated : entry) : [updated, ...products]
+    const returnRecord = record('return', { saleId: null, saleNumber: sale.number, adjustmentSaleId: sale.id, customerId: sale.customerId, productId: product.id, lineId: null, code: item.code, itemName: item.name, productType: 'suit', batchNumber: item.batchNumber, oldItemReturn: true, quantity: item.quantity, unitPrice: item.value, unitCostAtSale: item.cost, amount: item.amount, condition: item.condition, reason: item.reason, refundType: 'sale-adjustment', date: sale.date })
+    returnRecords.push(returnRecord)
+    stockMovements = addMovement({ ...database, stockMovements }, { productId: product.id, type: sellable ? 'customer-return' : 'customer-return-defective', quantity: item.quantity, referenceId: returnRecord.id, date: sale.date, note: item.reason || 'Old item return' })
+  }
   let customers = database.customers
   if (sale.customerId && split.credit > 0) customers = updateBalance(customers, sale.customerId, split.credit)
   let next = { ...database, products, customers, sales: [sale, ...database.sales], returns: [...returnRecords, ...database.returns], stockMovements }
   if (split.cash > 0) next = { ...next, payments: addPayment(next, { type: 'customer-payment', method: 'cash', amount: split.cash, customerId: sale.customerId, referenceId: sale.id, date: sale.date }) }
   if (split.bank > 0) next = { ...next, payments: addPayment(next, { type: 'customer-payment', method: 'bank', amount: split.bank, bankDetails, customerId: sale.customerId, referenceId: sale.id, date: sale.date }) }
-  if (split.cheque > 0) next = { ...next, cheques: [record('cheque', { direction: 'received', partyType: 'customer', partyId: sale.customerId, party: sale.customer, amount: split.cheque, issued: input.cheque?.chequeDate || input.cheque?.issued || sale.date, bank: input.cheque?.bank || input.cheque?.bankName || '', number: input.cheque?.number || input.cheque?.chequeNumber || '', expectedClearanceDate: input.cheque?.dueDate || input.cheque?.expectedClearanceDate || '', sourceType: 'sale', referenceId: sale.id, status: 'Pending' }), ...next.cheques] }
+  if (split.cheque > 0) {
+    const rows = chequeRows.length ? chequeRows : [{ ...input.cheque, amount: split.cheque }]
+    next = { ...next, cheques: [...rows.map((entry) => record('cheque', { direction: 'received', partyType: 'customer', partyId: sale.customerId, party: sale.customer, amount: amountOf(entry.amount), issued: entry.issued || entry.chequeDate || sale.date, bank: String(entry.bank || entry.bankName || '').trim(), number: String(entry.number || entry.chequeNumber || '').trim(), expectedClearanceDate: entry.expectedClearanceDate || entry.dueDate || '', sourceType: 'sale', referenceId: sale.id, status: 'Pending' })), ...next.cheques] }
+  }
   next = { ...next, counters: { ...next.counters, sale: (next.counters.sale || 0) + 1 }, auditHistory: addAudit(next, 'sale', sale.id, `Sale ${sale.number || sale.id} recorded`) }
   return { database: next, record: sale }
 }
 
 export function receivePurchase(database, input) {
+  const idempotencyKey = String(input.idempotencyKey || '')
+  const alreadySaved = idempotencyKey && database.purchases.find((entry) => entry.idempotencyKey === idempotencyKey)
+  if (alreadySaved) return { database, record: alreadySaved }
   if (!Array.isArray(input.items) || input.items.length === 0) throw new Error('Add at least one stock item before saving the purchase.')
   const supplier = input.supplierId ? database.suppliers.find((entry) => entry.id === input.supplierId) : null
   if (input.supplierId && !supplier) throw new Error('The selected supplier could not be found.')
@@ -315,6 +401,7 @@ export function receivePurchase(database, input) {
     supplierId: supplier ? supplier.id : null,
     supplier: supplier ? supplier.name : 'No supplier',
     supplierCode: supplier ? (supplier.supplierCode || '') : '',
+    ...(idempotencyKey ? { idempotencyKey } : {}),
     date: receivingDate,
     items: purchaseItems,
     total,
@@ -485,19 +572,6 @@ export function saveDailyRecord(database, input, actor = null) {
   const date = dateOf(input.date)
   const type = input.type === 'opening' ? 'opening' : 'closing'
   const branchId = normalizeBranchId(input.branchId)
-  if (type === 'closing' && !database.dailyClosings.some((entry) => entry.date === date && entry.type === 'opening' && recordMatchesBranch(entry, branchId))) {
-    throw new Error('Save the daily opening before recording the daily closing.')
-  }
-  const [year, month, day] = date.split('-').map(Number)
-  const isMonthEnd = Number.isInteger(day) && day === new Date(Date.UTC(year, month, 0)).getUTCDate()
-  const monthlyAudit = [...(database.stockAudits || [])].reverse().find((audit) => audit.period === 'monthly' && audit.periodKey === date.slice(0, 7) && audit.date === date)
-  const auditedCounts = new Map((monthlyAudit?.items || []).map((item) => [item.productId, Number(item.countedAvailable)]))
-  const stockAuditIsCurrent = Boolean(monthlyAudit)
-    && auditedCounts.size === database.products.length
-    && database.products.every((product) => auditedCounts.get(product.id) === Number(product.stockQuantity || 0) - Number(product.reservedQuantity || 0))
-  if (type === 'closing' && isMonthEnd && !stockAuditIsCurrent) {
-    throw new Error('Complete the monthly stock audit before saving this month-end closing.')
-  }
   const amount = amountOf(input.amount)
   const existing = database.dailyClosings.find((entry) => entry.date === date && entry.type === type && recordMatchesBranch(entry, branchId))
   if (type === 'opening' && existing && actor && actor.role !== 'admin' && actor.permissions?.admin !== true) {
@@ -603,17 +677,21 @@ export function runDatabaseCommand(database, command, input = {}, context = {}) 
   const branchId = normalizeBranchId(context.branchId || context.actor?.branchId || database.business?.branchId)
   const businessDate = context.businessDate || businessDateString()
   switch (command) {
-    case 'create-sale': {
-      assertSaleDayOpen(database, { date: businessDate, branchId })
-      return createSale(database, { ...input, date: businessDate, branchId })
-    }
+    case 'create-sale': return createSale(database, { ...input, date: billDate(input.date, businessDate), branchId })
     case 'receive-purchase': return receivePurchase(database, input)
     case 'customer-return': return processCustomerReturn(database, input)
     case 'supplier-return': return processSupplierReturn(database, input)
     case 'account-payment': return recordAccountPayment(database, input)
     case 'balance-adjustment': return recordBalanceAdjustment(database, input)
     case 'expense': return recordExpense(database, input)
-    case 'cheque-status': return updateChequeStatus(database, input.chequeId, input.status, { actor: context.actor, remarks: input.remarks, bounceDate: input.bounceDate, bounceReason: input.bounceReason, bankCharges: input.bankCharges })
+    case 'cheque-replace': return replaceCheque(database, input, context.actor)
+    case 'cheque-settle-replace': return settleAndReplaceCheque(database, input, context.actor)
+    case 'delete-cheque': return deleteCheque(database, input, context.actor)
+    case 'remove-account': return removeAccount(database, input)
+    case 'archive-product': return archiveProduct(database, input)
+    case 'defective-stock': return addDefectiveStock(database, input)
+    case 'update-purchase': return updatePurchase(database, input)
+    case 'cheque-status': return input.status === 'Paid by other method' ? settleChequeOutside(database, input, context.actor) : updateChequeStatus(database, input.chequeId, input.status, { actor: context.actor, remarks: input.remarks, bounceDate: input.bounceDate, bounceReason: input.bounceReason, bankCharges: input.bankCharges })
     case 'cheque-details': return updateChequeDetails(database, input, context.actor)
     case 'hold-order': return recordHeldOrder(database, input)
     case 'release-held-order': return releaseHeldOrder(database, input.heldId, 'resumed')
@@ -636,11 +714,9 @@ export function runDatabaseCommand(database, command, input = {}, context = {}) 
     case 'claim-update': return updateClaimDetails(database, input)
     case 'create-cheque': return createManualCheque(database, input, context.actor)
     case 'partial-deliver-held-order': {
-      assertSaleDayOpen(database, { date: businessDate, branchId })
       return partialDeliverHeldOrder(database, { ...input, date: businessDate, branchId })
     }
     case 'complete-held-order': {
-      assertSaleDayOpen(database, { date: businessDate, branchId })
       return completeHeldOrder(database, { ...input, date: businessDate, branchId })
     }
     case 'finance': return recordFinanceEntry(database, input)
@@ -666,9 +742,11 @@ export function processCustomerReturn(database, input) {
   const alreadyReturned = database.returns.filter((entry) => entry.saleId === sale.id && (entry.lineId || entry.productId) === returnKey).reduce((sum, entry) => sum + entry.quantity, 0)
   const soldQuantity = originalItem.lineId ? originalItem.quantity : sale.items.filter((item) => item.productId === originalItem.productId).reduce((sum, item) => sum + item.quantity, 0)
   if (alreadyReturned + quantity > soldQuantity) throw new Error('Return quantity exceeds the amount sold and not yet returned.')
-  const amount = quantity * originalItem.unitPrice * (originalItem.productType === 'tan' ? Number(originalItem.metersPerTan || 0) : 1)
+  const amount = returnRefundAmount(sale, originalItem, quantity, alreadyReturned)
   const condition = input.condition || 'sellable'
-  const result = record('return', { saleId: sale.id, saleNumber: sale.number, customerId: sale.customerId, productId: originalItem.productId, lineId: originalItem.lineId, code: originalItem.code, itemName: originalItem.name, productType: originalItem.productType || 'suit', tanType: originalItem.tanType || '', batchNumber: originalItem.batchNumber || '', metersPerTan: originalItem.metersPerTan, quantity, unitPrice: originalItem.unitPrice, unitCostAtSale: Number(originalItem.unitCostAtSale || 0), amount, condition, refundType: input.refundType || 'khata', date: dateOf(input.date) })
+  const refundType = input.refundType || (sale.customerId ? 'khata' : 'cash')
+  if (refundType === 'khata' && !sale.customerId) throw new Error('This bill has no customer khata. Choose a cash refund.')
+  const result = record('return', { saleId: sale.id, saleNumber: sale.number, customerId: sale.customerId, productId: originalItem.productId, lineId: originalItem.lineId, code: originalItem.code, itemName: originalItem.name, productType: originalItem.productType || 'suit', tanType: originalItem.tanType || '', batchNumber: originalItem.batchNumber || '', metersPerTan: originalItem.metersPerTan, quantity, unitPrice: originalItem.unitPrice, unitCostAtSale: Number(originalItem.unitCostAtSale || 0), amount, condition, refundType, date: dateOf(input.date) })
   let products = database.products
   let stockMovements = database.stockMovements
   if (condition === 'sellable' || condition === 'Sellable stock') {
@@ -729,6 +807,9 @@ export function recordBalanceAdjustment(database, input) {
 }
 
 export function recordAccountPayment(database, input) {
+  const idempotencyKey = String(input.idempotencyKey || '')
+  const alreadySaved = idempotencyKey && (database.payments.find((entry) => entry.idempotencyKey === idempotencyKey) || database.cheques.find((entry) => entry.idempotencyKey === idempotencyKey))
+  if (alreadySaved) return { database, record: alreadySaved }
   const amount = amountOf(input.amount)
   if (!amount) throw new Error('Payment amount must be greater than zero.')
   const isCustomer = input.accountType === 'customer'
@@ -738,10 +819,10 @@ export function recordAccountPayment(database, input) {
   if (!account) throw new Error(`The ${input.accountType} account could not be found.`)
   const method = input.method || 'cash'
   if (!['cash', 'bank', 'cheque'].includes(method)) throw new Error('Payment method must be cash, bank, or cheque.')
-  const payment = record('payment', { type: isCustomer ? 'customer-payment' : 'supplier-payment', accountType: input.accountType, method, amount, customerId: isCustomer ? account.id : undefined, supplierId: isCustomer ? undefined : account.id, referenceId: input.referenceId || '', date: dateOf(input.date), note: input.note || '' })
+  const payment = record('payment', { type: isCustomer ? 'customer-payment' : 'supplier-payment', accountType: input.accountType, method, amount, customerId: isCustomer ? account.id : undefined, supplierId: isCustomer ? undefined : account.id, referenceId: input.referenceId || '', date: dateOf(input.date), note: input.note || '', ...(method === 'bank' && input.bankDetails ? { bankDetails: input.bankDetails } : {}), ...(idempotencyKey ? { idempotencyKey } : {}) })
   const rows = method === 'cheque' ? accountRows : updateBalance(accountRows, account.id, -amount)
   let next = { ...database, [isCustomer ? 'customers' : 'suppliers']: rows, payments: method === 'cheque' ? database.payments : [payment, ...database.payments] }
-  if (method === 'cheque') next = { ...next, cheques: [record('cheque', { direction: isCustomer ? 'received' : 'given', partyType: input.accountType, partyId: account.id, party: account.name, amount, number: input.cheque?.number || '', issued: dateOf(input.date), bank: input.cheque?.bank || '', referenceId: payment.id, status: 'Pending' }), ...next.cheques] }
+  if (method === 'cheque') next = { ...next, cheques: [record('cheque', { direction: isCustomer ? 'received' : 'given', partyType: input.accountType, partyId: account.id, party: account.name, amount, number: input.cheque?.number || '', issued: dateOf(input.date), bank: input.cheque?.bank || '', referenceId: payment.id, status: 'Pending', ...(idempotencyKey ? { idempotencyKey } : {}) }), ...next.cheques] }
   next = { ...next, auditHistory: addAudit(next, payment.type, payment.id, `${input.accountType} payment recorded`) }
   return { database: next, record: payment }
 }
@@ -761,6 +842,7 @@ export function updateChequeStatus(database, chequeId, status, options = {}) {
   const cheque = database.cheques.find((entry) => entry.id === chequeId)
   if (!cheque) throw new Error('Cheque could not be found.')
   if (cheque.status === status) return { database, record: cheque }
+  const remaining = money(Number(cheque.amount || 0) - Number(cheque.paidOutsideChequeAmount || 0))
   const previousStatus = cheque.status || 'Pending'
   const pendingStatuses = ['Pending', 'Deposited / Presented', 'Under Clearing', 'Rescheduled']
   const bounced = ['Returned', 'Bounced', 'Bounced / Dishonoured'].includes(status)
@@ -790,14 +872,14 @@ export function updateChequeStatus(database, chequeId, status, options = {}) {
   }
   let next = { ...database, cheques: database.cheques.map((entry) => entry.id === chequeId ? updated : entry) }
   if (status === 'Cleared' && !cheque.appliedToBalance) {
-    if (cheque.partyType === 'customer' && cheque.partyId) next = { ...next, customers: updateBalance(next.customers, cheque.partyId, -Number(cheque.amount || 0)) }
-    if (cheque.partyType === 'supplier' && cheque.partyId) next = { ...next, suppliers: updateBalance(next.suppliers, cheque.partyId, -Number(cheque.amount || 0)) }
-    next = { ...next, cheques: next.cheques.map((entry) => entry.id === chequeId ? { ...entry, appliedToBalance: true } : entry), payments: addPayment(next, { type: cheque.partyType === 'customer' ? 'customer-payment' : 'supplier-payment', method: 'cheque-cleared', amount: cheque.amount, customerId: cheque.partyType === 'customer' ? cheque.partyId : undefined, supplierId: cheque.partyType === 'supplier' ? cheque.partyId : undefined, referenceId: cheque.referenceId, date: dateOf() }) }
+    if (cheque.partyType === 'customer' && cheque.partyId) next = { ...next, customers: updateBalance(next.customers, cheque.partyId, -remaining) }
+    if (cheque.partyType === 'supplier' && cheque.partyId) next = { ...next, suppliers: updateBalance(next.suppliers, cheque.partyId, -remaining) }
+    next = { ...next, cheques: next.cheques.map((entry) => entry.id === chequeId ? { ...entry, appliedToBalance: true } : entry), payments: addPayment(next, { type: cheque.partyType === 'customer' ? 'customer-payment' : 'supplier-payment', method: 'cheque-cleared', amount: remaining, customerId: cheque.partyType === 'customer' ? cheque.partyId : undefined, supplierId: cheque.partyType === 'supplier' ? cheque.partyId : undefined, referenceId: cheque.referenceId, date: dateOf() }) }
   }
   if (bounced && cheque.status === 'Cleared' && cheque.appliedToBalance) {
-    if (cheque.partyType === 'customer' && cheque.partyId) next = { ...next, customers: updateBalance(next.customers, cheque.partyId, Number(cheque.amount || 0)) }
-    if (cheque.partyType === 'supplier' && cheque.partyId) next = { ...next, suppliers: updateBalance(next.suppliers, cheque.partyId, Number(cheque.amount || 0)) }
-    next = { ...next, cheques: next.cheques.map((entry) => entry.id === chequeId ? { ...entry, appliedToBalance: false } : entry), payments: addPayment(next, { type: 'cheque-reversal', method: 'cheque-returned', amount: cheque.amount, customerId: cheque.partyType === 'customer' ? cheque.partyId : undefined, supplierId: cheque.partyType === 'supplier' ? cheque.partyId : undefined, referenceId: cheque.referenceId, date: dateOf() }) }
+    if (cheque.partyType === 'customer' && cheque.partyId) next = { ...next, customers: updateBalance(next.customers, cheque.partyId, remaining) }
+    if (cheque.partyType === 'supplier' && cheque.partyId) next = { ...next, suppliers: updateBalance(next.suppliers, cheque.partyId, remaining) }
+    next = { ...next, cheques: next.cheques.map((entry) => entry.id === chequeId ? { ...entry, appliedToBalance: false } : entry), payments: addPayment(next, { type: 'cheque-reversal', method: 'cheque-returned', amount: remaining, customerId: cheque.partyType === 'customer' ? cheque.partyId : undefined, supplierId: cheque.partyType === 'supplier' ? cheque.partyId : undefined, referenceId: cheque.referenceId, date: dateOf() }) }
   }
   const auditHistory = [...next.auditHistory, record('audit', { type: 'cheque-status', referenceId: cheque.id, description: `Cheque marked ${status.toLowerCase()}${historyEntry.remarks ? `: ${historyEntry.remarks}` : ''}`, date: timestamp, userId: historyEntry.userId, userName: historyEntry.userName })]
   next = { ...next, auditHistory }
@@ -875,10 +957,25 @@ function legacyHeldItemMatches(products, item, product) {
   return matches.length === 1 && matches[0].id === product.id
 }
 
-export function calculateDailyClosing(database, date) {
+// The cash the drawer starts the day with: the amount entered for that day, or else what the last
+// counted (or entered) day left behind plus every cash movement since.
+export function openingCashFor(database, date) {
+  const records = (database.dailyClosings || []).filter((entry) => entry.type === 'opening' || entry.type === 'closing')
+  const own = records.find((entry) => entry.type === 'opening' && String(entry.date).slice(0, 10) === date)
+  if (own) return Number(own.amount || 0)
+  const last = records.filter((entry) => String(entry.date).slice(0, 10) < date)
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)) || (a.type === 'closing' ? -1 : 1))[0]
+  if (!last) return 0
+  const start = String(last.date).slice(0, 10)
+  const days = new Set([...database.sales, ...database.payments, ...(database.expenses || []), ...(database.financeEntries || []), ...(database.bankTransactions || [])].map((entry) => String(entry.date || '').slice(0, 10)).filter((day) => day > start && day < date))
+  let cash = last.type === 'closing' ? Number(last.counted ?? last.amount ?? 0) : calculateDailyClosing(database, start, Number(last.amount || 0)).expectedCash
+  for (const day of [...days].sort()) cash = calculateDailyClosing(database, day, cash).expectedCash
+  return cash
+}
+export function calculateDailyClosing(database, date, carriedCash = null) {
   const dateOnly = (value) => String(value || '').slice(0, 10)
   const sameDate = (entry) => dateOnly(entry.date) === date
-  const opening = database.dailyClosings.find((entry) => entry.type === 'opening' && sameDate(entry))?.amount || 0
+  const opening = carriedCash ?? openingCashFor(database, date)
   const sumPayment = (predicate) => database.payments.filter((entry) => sameDate(entry) && predicate(entry)).reduce((sum, entry) => sum + Number(entry.amount || 0), 0)
   const salesOnDate = database.sales.filter((sale) => dateOnly(sale.date) === date)
   const salePaymentTotal = (method) => salesOnDate.reduce((sum, sale) => {
@@ -1090,7 +1187,7 @@ export function calculateAccountLedger(database, accountType, accountId) {
     ...(isCustomer
       ? database.sales.filter((sale) => sale.customerId === account.id).map((sale) => ({ id: sale.id, date: sale.date, title: `Sale ${sale.number || ''}`.trim(), amount: Number(sale.total || 0), direction: 'debit' }))
       : database.purchases.filter((purchase) => purchase.supplierId === account.id).map((purchase) => ({ id: purchase.id, date: purchase.date, title: `Stock purchase · ${receivingLabel(purchase)}`, batchNumber: receivingLabel(purchase), amount: Number(purchase.total || 0), direction: 'debit' }))),
-    ...database.payments.filter((payment) => payment[isCustomer ? 'customerId' : 'supplierId'] === account.id).map((payment) => ({ id: payment.id, date: payment.date, title: `${payment.method} ${payment.type === 'cheque-reversal' ? 'returned' : 'payment'}`, amount: Number(payment.amount || 0), direction: payment.type === 'cheque-reversal' ? 'debit' : 'credit' })),
+    ...database.payments.filter((payment) => payment[isCustomer ? 'customerId' : 'supplierId'] === account.id).map((payment) => ({ id: payment.id, date: payment.date, title: `${payment.method} ${payment.type === 'cheque-reversal' ? 'returned' : 'payment'}`, amount: Number(payment.amount || 0), direction: payment.type === 'cheque-reversal' ? 'debit' : payment.type === 'customer-refund' ? 'memo' : 'credit' })),
     ...(isCustomer ? database.accountAdjustments.filter((entry) => entry.customerId === account.id).map((entry) => ({ id: entry.id, date: entry.date, title: entry.direction === 'debit' ? 'Balance increased' : 'Balance reduced', reason: entry.reason, note: entry.reason, amount: Number(entry.amount || 0), direction: entry.direction })) : []),
     ...(isCustomer
       ? database.returns.filter((entry) => entry.customerId === account.id && entry.refundType !== 'sale-adjustment').map((entry) => ({ id: entry.id, date: entry.date, title: entry.refundType === 'cash' ? `Cash refund · ${entry.itemName}` : `Khata return · ${entry.itemName}`, amount: Number(entry.amount || 0), direction: entry.refundType === 'cash' ? 'memo' : 'credit' }))
@@ -1255,6 +1352,9 @@ export function completeHeldOrder(database, input) {
     cheque: input.cheque || held.cheque,
     paymentDue: input.paymentDue || held.paymentDue || '',
     number: input.number,
+    customerPhone: input.customerPhone || held.customerPhone || '',
+    customerAddress: input.customerAddress || held.customerAddress || '',
+    padInvoiceNumber: input.padInvoiceNumber || held.padInvoiceNumber || '',
   })
 }
 
@@ -1296,6 +1396,9 @@ export function partialDeliverHeldOrder(database, input) {
     cheque: input.cheque,
     paymentDue: input.paymentDue || '',
     number: input.number,
+    customerPhone: input.customerPhone || held.customerPhone || '',
+    customerAddress: input.customerAddress || held.customerAddress || '',
+    padInvoiceNumber: input.padInvoiceNumber || held.padInvoiceNumber || '',
   })
   saleResult.database = { ...saleResult.database, auditHistory: addAudit(saleResult.database, 'held-order-partial', held.id, `Partial delivery from held order ${held.id}`) }
   return { database: saleResult.database, record: { sale: saleResult.record, heldOrder: remainingItems.length ? saleResult.database.heldOrders.find((entry) => entry.id === held.id) : null } }
@@ -1468,13 +1571,16 @@ export function updateSaleReceiptDetails(database, input) {
   return { database: { ...database, sales: database.sales.map((entry) => entry.id === sale.id ? updated : entry), auditHistory: addAudit(database, 'sale-receipt-update', sale.id, `Receipt details updated for ${sale.number}`) }, record: updated }
 }
 
-export function updateSaleBill(database, input) {
+export function updateSaleBill(originalDatabase, input) {
+  let database = originalDatabase
   const sale = database.sales.find((entry) => entry.id === input.saleId)
   if (!sale) throw new Error('Sale could not be found.')
   if ((sale.items || []).some((item) => item.isReturn || item.originalSaleId) || database.returns.some((entry) => entry.saleId === sale.id || entry.adjustmentSaleId === sale.id)) {
     throw new Error('A bill linked to returns cannot be edited. Process a separate correction instead.')
   }
   if (!sale.payments || !['paid', 'credit'].includes(sale.status)) throw new Error('This bill has incomplete payment history and cannot be edited safely.')
+  const today = businessDateString()
+  const saleDate = input.date ? billDate(input.date, sale.date > today ? sale.date : today) : sale.date
   const originalItems = sale.items || []
   if (!originalItems.length) throw new Error('This bill has no saved items to reconcile safely.')
   if (!Array.isArray(input.items) || input.items.length === 0) throw new Error('A bill must keep at least one item. Add an item before saving.')
@@ -1520,10 +1626,11 @@ export function updateSaleBill(database, input) {
   if (cash + bank + cheque > total + 0.005) throw new Error('The edited total cannot be less than payments already recorded.')
   const linkedCheques = database.cheques.filter((entry) => entry.sourceType === 'sale' && entry.referenceId === sale.id)
   const activeCheques = linkedCheques.filter((entry) => entry.status !== 'Cancelled')
-  if (input.payments && activeCheques.length > 1) throw new Error('This bill has multiple linked cheques; update those through the cheque register.')
+  if (input.payments && activeCheques.length > 1 && Math.abs(activeCheques.reduce((sum, entry) => sum + Number(entry.amount || 0), 0) - cheque) > 0.005) throw new Error('This bill has multiple linked cheques; update those through the cheque register.')
   const activeCheque = activeCheques[0]
+  const keepCheques = activeCheques.length > 1
   const chequeInput = input.cheque || paymentInput?.chequeDetails || {}
-  const chequeInfoChanged = activeCheque && cheque > 0 && (
+  const chequeInfoChanged = activeCheque && !keepCheques && cheque > 0 && (
     Number(activeCheque.amount || 0) !== cheque
     || String(activeCheque.number || '') !== String(chequeInput.chequeNumber ?? chequeInput.number ?? activeCheque.number ?? '')
     || String(activeCheque.bank || '') !== String(chequeInput.bankName ?? chequeInput.bank ?? activeCheque.bank ?? '')
@@ -1536,7 +1643,13 @@ export function updateSaleBill(database, input) {
   }
   if (chequeInfoChanged && activeCheque && activeCheque.status !== 'Pending') throw new Error('Only a pending cheque can be changed while editing a bill.')
   const due = Math.max(0, total - cash - bank)
-  if (due > 0 && !sale.customerId) throw new Error('A bill with unpaid balance needs a customer.')
+  const wantsCustomer = (input.customerId && input.customerId !== 'walk-in' && input.customerId !== sale.customerId) || !sale.customerId
+  const resolved = wantsCustomer ? resolveSaleCustomer(database, { ...input, customer: input.customer ?? sale.customer, customerPhone: input.customerPhone ?? sale.customerPhone, customerAddress: input.customerAddress ?? sale.customerAddress }) : null
+  if (resolved) database = resolved.database
+  const customer = resolved?.customer || null
+  const customerId = customer?.id || sale.customerId || null
+  if (due > 0 && !customerId) throw new Error('A bill with unpaid balance needs a customer.')
+  if (customer && sale.customerId && activeCheques.some((entry) => entry.status !== 'Pending')) throw new Error('This bill has a cheque in progress; its customer cannot be changed.')
   const oldByProduct = new Map()
   const newByProduct = new Map()
   for (const item of originalItems) oldByProduct.set(item.productId, (oldByProduct.get(item.productId) || 0) + Number(item.quantity || 0))
@@ -1550,6 +1663,8 @@ export function updateSaleBill(database, input) {
   const products = database.products.map((product) => ({ ...product, stockQuantity: Number(product.stockQuantity || 0) + (oldByProduct.get(product.id) || 0) - (newByProduct.get(product.id) || 0) }))
   const updated = {
     ...sale,
+    date: saleDate,
+    ...(customer ? { customerId, customer: customer.name, customerDetails: null } : {}),
     items,
     subtotal,
     discount,
@@ -1595,11 +1710,11 @@ export function updateSaleBill(database, input) {
   const retainedMovements = database.stockMovements.filter((movement) => movement.type !== 'sale' || movement.referenceId !== sale.id)
   const updatedMovements = items.map((item) => {
     const originalMovement = movementByLine.get(item.lineId)
-    if (originalMovement) return { ...originalMovement, productId: item.productId, quantity: -item.quantity }
+    if (originalMovement) return { ...originalMovement, productId: item.productId, quantity: -item.quantity, date: saleDate }
     return record('move', { productId: item.productId, type: 'sale', quantity: -item.quantity, referenceId: sale.id, date: sale.date, note: sale.number || 'Sale' })
   })
-  const customers = sale.customerId ? updateBalance(database.customers, sale.customerId, due - Number(sale.due || 0)) : database.customers
-  let payments = database.payments
+  const customers = updateBalance(updateBalance(database.customers, sale.customerId, -Number(sale.due || 0)), customerId, due)
+  let payments = database.payments.map((entry) => entry.type === 'customer-payment' && entry.referenceId === sale.id && entry.method !== 'cheque-cleared' ? { ...entry, customerId, date: saleDate } : entry)
   if (input.payments) {
     for (const [method, amount] of [['cash', cash], ['bank', bank]]) {
       const linked = payments.filter((entry) => entry.type === 'customer-payment' && entry.referenceId === sale.id && entry.method === method)
@@ -1607,11 +1722,13 @@ export function updateSaleBill(database, input) {
       payments = payments.map((entry) => entry.type === 'customer-payment' && entry.referenceId === sale.id && entry.method === method
         ? { ...entry, amount: entry.id === keepId ? amount : 0, ...(method === 'bank' ? { bankDetails: updated.bankDetails } : {}) }
         : entry)
-      if (!linked.length && amount > 0) payments = addPayment({ ...database, payments }, { type: 'customer-payment', method, amount, ...(method === 'bank' ? { bankDetails: updated.bankDetails } : {}), customerId: sale.customerId, referenceId: sale.id, date: sale.date })
+      if (!linked.length && amount > 0) payments = addPayment({ ...database, payments }, { type: 'customer-payment', method, amount, ...(method === 'bank' ? { bankDetails: updated.bankDetails } : {}), customerId, referenceId: sale.id, date: saleDate })
     }
   }
-  let cheques = database.cheques
-  if (input.payments && activeCheque && cheque > 0) {
+  let cheques = customer ? database.cheques.map((entry) => activeCheques.includes(entry) ? { ...entry, partyId: customerId, party: customer.name } : entry) : database.cheques
+  if (keepCheques) {
+    // Several cheques on one bill stay as they are; the cheque register changes them.
+  } else if (input.payments && activeCheque && cheque > 0) {
     cheques = cheques.map((entry) => entry.id === activeCheque.id ? {
       ...entry,
       amount: cheque,
@@ -1625,7 +1742,7 @@ export function updateSaleBill(database, input) {
     cheques = cheques.map((entry) => entry.id === activeCheque.id ? { ...entry, amount: 0, status: 'Cancelled', cancelledAt: timestamp, statusHistory: [...(entry.statusHistory || []), { status: 'Cancelled', date: timestamp, remarks: 'Cheque removed while editing sale bill' }] } : entry)
   } else if (input.payments && cheque > 0) {
     cheques = [record('cheque', {
-      direction: 'received', partyType: 'customer', partyId: sale.customerId, party: sale.customer, amount: cheque,
+      direction: 'received', partyType: 'customer', partyId: customerId, party: updated.customer, amount: cheque,
       issued: String(chequeInput.chequeDate ?? chequeInput.issued ?? sale.date).slice(0, 10),
       bank: String(chequeInput.bankName ?? chequeInput.bank ?? '').trim(), number: String(chequeInput.chequeNumber ?? chequeInput.number ?? '').trim(),
       expectedClearanceDate: String(chequeInput.dueDate ?? chequeInput.expectedClearanceDate ?? '').slice(0, 10), sourceType: 'sale', referenceId: sale.id, status: 'Pending',
@@ -1769,4 +1886,238 @@ export function bankSummary(database, date) {
   const transfers = (database.financeEntries || []).filter((entry) => sameDate(entry) && entry.type === 'transfer').reduce((sum, entry) => sum + Number(entry.amount || 0), 0)
   const capital = (database.financeEntries || []).filter((entry) => sameDate(entry) && entry.type === 'capital').reduce((sum, entry) => sum + Number(entry.amount || 0), 0)
   return { date: date || 'all', bankIn, bankOut, transfers, capital, netBank: bankIn + capital - bankOut - transfers }
+}
+
+const openChequeStatuses = ['Pending', 'Deposited / Presented', 'Under Clearing', 'Rescheduled']
+const chequeRemaining = (cheque) => money(Number(cheque.amount || 0) - Number(cheque.paidOutsideChequeAmount || 0))
+
+function chequeAudit(database, cheque, type, description, actor) {
+  return [...database.auditHistory, record('audit', { type, referenceId: cheque.id, description, date: now(), userId: String(actor?._id || ''), userName: actor?.name || '' })]
+}
+
+// Money for a cheque that arrived as cash or a bank transfer instead.
+export function settleChequeOutside(database, input, actor = null) {
+  const cheque = database.cheques.find((entry) => entry.id === input.chequeId)
+  if (!cheque) throw new Error('Cheque could not be found.')
+  if (!openChequeStatuses.includes(cheque.status || 'Pending')) throw new Error(`A ${String(cheque.status).toLowerCase()} cheque cannot take another payment.`)
+  const amount = amountOf(input.settlementAmount)
+  const remaining = chequeRemaining(cheque)
+  if (!amount) throw new Error('Payment amount must be greater than zero.')
+  if (amount > remaining + 0.005) throw new Error(`Payment cannot be more than the remaining Rs. ${remaining.toLocaleString()}.`)
+  const method = input.paymentMethod
+  if (!['cash', 'bank'].includes(method)) throw new Error('Choose cash or bank for this payment.')
+  if (method === 'bank' && !String(input.bankDetails?.bankName || '').trim()) throw new Error('Choose a bank account or enter the bank name.')
+  const isCustomer = cheque.partyType === 'customer'
+  const collection = isCustomer ? 'customers' : 'suppliers'
+  const date = dateOf(input.paymentDate)
+  const settled = amount >= remaining - 0.005
+  const status = settled ? 'Paid by other method' : cheque.status || 'Pending'
+  const remarks = String(input.remarks || '').trim()
+  const updated = {
+    ...cheque,
+    status,
+    paidOutsideChequeAmount: money(Number(cheque.paidOutsideChequeAmount || 0) + amount),
+    statusHistory: [...(cheque.statusHistory || []), { previousStatus: cheque.status || 'Pending', status, date: now(), userId: String(actor?._id || ''), userName: actor?.name || '', remarks: `Rs. ${amount} received by ${method}${remarks ? `: ${remarks}` : ''}` }],
+  }
+  let payments = database.payments
+  // A cheque given with a delivery was already counted as paid, so only the way it was paid changes.
+  if (cheque.appliedToBalance) {
+    let left = amount
+    payments = payments.map((entry) => {
+      if (!left || entry.referenceId !== cheque.referenceId || entry.method !== 'cheque') return entry
+      const taken = Math.min(left, Number(entry.amount || 0))
+      left = money(left - taken)
+      return { ...entry, amount: money(Number(entry.amount) - taken) }
+    })
+  }
+  const payment = record('payment', { type: isCustomer ? 'customer-payment' : 'supplier-payment', accountType: cheque.partyType, method, amount, customerId: isCustomer ? cheque.partyId : undefined, supplierId: isCustomer ? undefined : cheque.partyId, referenceId: cheque.id, date, note: `Cheque ${cheque.number || ''} paid by ${method}`.replace('  ', ' '), ...(method === 'bank' ? { bankDetails: input.bankDetails } : {}) })
+  const next = {
+    ...database,
+    cheques: database.cheques.map((entry) => entry.id === cheque.id ? updated : entry),
+    [collection]: cheque.appliedToBalance || !cheque.partyId ? database[collection] : updateBalance(database[collection], cheque.partyId, -amount),
+    payments: [payment, ...payments],
+    auditHistory: chequeAudit(database, cheque, 'cheque-payment', `Rs. ${amount} for cheque ${cheque.number || ''} received by ${method}`, actor),
+  }
+  return { database: next, record: updated }
+}
+
+export function replaceCheque(database, input, actor = null) {
+  const cheque = database.cheques.find((entry) => entry.id === input.chequeId)
+  if (!cheque) throw new Error('Cheque could not be found.')
+  if (!openChequeStatuses.includes(cheque.status || 'Pending')) throw new Error(`A ${String(cheque.status).toLowerCase()} cheque cannot be replaced.`)
+  const number = String(input.number || '').trim()
+  const bank = String(input.bank || '').trim()
+  if (!number || !bank) throw new Error('Enter the new cheque number and bank.')
+  const remaining = chequeRemaining(cheque)
+  if (!(remaining > 0)) throw new Error('Nothing remains on this cheque.')
+  const { id, createdAt, statusHistory, rescheduleHistory, rescheduleCount, paidOutsideChequeAmount, idempotencyKey, ...kept } = cheque
+  const replacement = record('cheque', { ...kept, number, bank, amount: remaining, issued: dateOf(input.issued), expectedClearanceDate: input.expectedClearanceDate ? dateOf(input.expectedClearanceDate) : '', notes: String(input.notes || '').trim(), status: 'Pending', replacesChequeId: cheque.id })
+  const updated = { ...cheque, status: 'Cancelled', cancelledAt: now(), replacedByChequeId: replacement.id, statusHistory: [...(cheque.statusHistory || []), { previousStatus: cheque.status || 'Pending', status: 'Cancelled', date: now(), userId: String(actor?._id || ''), userName: actor?.name || '', remarks: `Replaced by cheque ${number}` }] }
+  const next = { ...database, cheques: [replacement, ...database.cheques.map((entry) => entry.id === cheque.id ? updated : entry)], auditHistory: chequeAudit(database, cheque, 'cheque-replacement', `Cheque ${cheque.number || ''} replaced by ${number}`, actor) }
+  return { database: next, record: replacement }
+}
+
+export function settleAndReplaceCheque(database, input, actor = null) {
+  const cheque = database.cheques.find((entry) => entry.id === input.chequeId)
+  if (cheque && Number(input.settlementAmount) >= chequeRemaining(cheque) - 0.005) throw new Error('Payment amount must be less than the outstanding amount so a balance remains for the new cheque.')
+  const settled = settleChequeOutside(database, input, actor)
+  return replaceCheque(settled.database, { ...input.replacementCheque, chequeId: input.chequeId }, actor)
+}
+
+export function deleteCheque(database, input, actor = null) {
+  const cheque = database.cheques.find((entry) => entry.id === input.chequeId)
+  if (!cheque) throw new Error('Cheque could not be found.')
+  if ((cheque.status || 'Pending') !== 'Pending') throw new Error('Only a pending cheque can be deleted.')
+  if (Number(cheque.paidOutsideChequeAmount || 0) > 0) throw new Error('This cheque already has a payment and cannot be deleted.')
+  if (cheque.appliedToBalance) throw new Error('This cheque was counted as payment for a delivery. Record its payment or replace it instead.')
+  // The bill keeps its unpaid amount: a cheque only lowers the khata once it clears.
+  const sales = cheque.sourceType === 'sale' ? database.sales.map((sale) => sale.id === cheque.referenceId ? { ...sale, payments: { ...sale.payments, cheque: Math.max(0, money(Number(sale.payments?.cheque || 0) - Number(cheque.amount || 0))) } } : sale) : database.sales
+  return { database: { ...database, sales, cheques: database.cheques.filter((entry) => entry.id !== cheque.id), auditHistory: chequeAudit(database, cheque, 'cheque-delete', `Cheque ${cheque.number || ''} of Rs. ${cheque.amount} deleted`, actor) }, record: cheque }
+}
+
+// An account with any history is only hidden, so its bills and payments stay readable.
+export function removeAccount(database, input) {
+  const isCustomer = input.accountType === 'customer'
+  const key = isCustomer ? 'customers' : 'suppliers'
+  const account = database[key].find((entry) => entry.id === input.accountId)
+  if (!account) throw new Error(`The ${input.accountType} account could not be found.`)
+  const field = isCustomer ? 'customerId' : 'supplierId'
+  const linked = Number(account.balance || 0) !== 0 || Number(account.openingBalance || 0) !== 0
+    || ['sales', 'purchases', 'payments', 'returns', 'supplierReturns', 'accountAdjustments', 'installments', 'heldOrders', 'claims', 'products'].some((name) => (database[name] || []).some((entry) => entry[field] === account.id))
+    || database.cheques.some((entry) => entry.partyId === account.id)
+  const updated = { ...account, active: false }
+  const rows = linked ? database[key].map((entry) => entry.id === account.id ? updated : entry) : database[key].filter((entry) => entry.id !== account.id)
+  return { database: { ...database, [key]: rows, auditHistory: addAudit(database, `${input.accountType}-remove`, account.id, `${account.name} ${linked ? 'deactivated' : 'deleted'}`) }, record: updated }
+}
+
+export function archiveProduct(database, input) {
+  const product = database.products.find((entry) => entry.id === input.productId)
+  if (!product) throw new Error('Product could not be found.')
+  if (Number(product.reservedQuantity || 0) > 0) throw new Error('This item is reserved by a held bill. Complete or cancel that bill first.')
+  const updated = { ...product, active: false }
+  return { database: { ...database, products: database.products.map((entry) => entry.id === product.id ? updated : entry), auditHistory: addAudit(database, 'product-archive', product.id, `Product ${product.name} removed from active stock`) }, record: updated }
+}
+
+export function addDefectiveStock(database, input) {
+  const quantity = positiveQuantity(input.quantity)
+  const reason = String(input.reason || '').trim()
+  const existing = input.productId ? database.products.find((entry) => entry.id === input.productId) : null
+  if (input.productId && !existing) throw new Error('Product could not be found.')
+  const article = String(input.article || '').trim()
+  const brandName = String(input.brandName || '').trim()
+  const product = existing || record('product', { name: article || brandName || 'Defective suit', article, brandName, code: article || makeId('sku'), categoryId: null, batchNumber: String(input.batchNumber || '').trim(), stockQuantity: 0, reservedQuantity: 0, defectiveQuantity: 0, averageCost: amountOf(input.averageCost || 0), salePrice: 0, supplierId: null, rackLocation: '', active: true })
+  const updated = { ...product, defectiveQuantity: Number(product.defectiveQuantity || 0) + quantity }
+  const products = existing ? database.products.map((entry) => entry.id === product.id ? updated : entry) : [updated, ...database.products]
+  const next = { ...database, products, stockMovements: addMovement(database, { productId: product.id, type: 'defective-added', quantity, referenceId: product.id, date: dateOf(input.date), note: reason }), auditHistory: addAudit(database, 'defective-stock', product.id, `${quantity} defective units added for ${product.name}${reason ? `: ${reason}` : ''}`) }
+  return { database: next, record: updated }
+}
+
+const purchaseToken = (purchase) => JSON.stringify([purchase?.id, purchase?.items, purchase?.date, purchase?.padNumber, purchase?.payments, purchase?.cheques, purchase?.appendOperations])
+
+// Receives extra items through the normal path, then folds them into the delivery they belong to.
+function addItemsToPurchase(database, purchase, items) {
+  const received = receivePurchase(database, { supplierId: purchase.supplierId, date: purchase.date, padNumber: purchase.padNumber, items })
+  const extra = received.record
+  const moveReference = (entry) => entry.referenceId === extra.id ? { ...entry, referenceId: purchase.id } : entry
+  const merged = { ...purchase, items: [...purchase.items, ...extra.items], total: money(Number(purchase.total || 0) + extra.total), due: money(Number(purchase.due || 0) + extra.due) }
+  const next = {
+    ...received.database,
+    purchases: received.database.purchases.filter((entry) => entry.id !== extra.id).map((entry) => entry.id === purchase.id ? merged : entry),
+    stockMovements: received.database.stockMovements.map(moveReference),
+    products: received.database.products.map((entry) => entry.purchaseId === extra.id ? { ...entry, purchaseId: purchase.id } : entry),
+    auditHistory: database.auditHistory,
+  }
+  return { database: next, purchase: merged }
+}
+
+export function updatePurchase(database, input) {
+  const purchase = database.purchases.find((entry) => entry.id === input.purchaseId)
+  if (!purchase) throw new Error('Delivery could not be found.')
+  if (input.appendStock) {
+    const key = String(input.appendIdempotencyKey || '')
+    if (key && (purchase.appendOperations || []).includes(key)) return { database, record: purchase }
+    const added = addItemsToPurchase(database, purchase, input.appendItems)
+    const updated = { ...added.purchase, appendOperations: [...(purchase.appendOperations || []), ...(key ? [key] : [])] }
+    return { database: { ...added.database, purchases: added.database.purchases.map((entry) => entry.id === purchase.id ? updated : entry), auditHistory: addAudit(database, 'purchase-update', purchase.id, `Stock added to delivery ${receivingLabel(purchase)}`) }, record: updated }
+  }
+  if (input.expectedPurchaseToken && input.expectedPurchaseToken !== purchaseToken(purchase)) throw new Error('This delivery changed on another screen. Close it and open it again.')
+  if (!Array.isArray(input.items) || !input.items.length) throw new Error('A delivery must keep at least one item.')
+  const date = dateOf(input.date ?? purchase.date)
+  const oldItems = purchase.items || []
+  const lineKey = (item, index) => item.lineId || `legacy-line-${index}`
+  const oldKeys = oldItems.map(lineKey)
+  const submitted = new Map(input.items.filter((item) => oldKeys.includes(item.lineId)).map((item) => [item.lineId, item]))
+  const added = input.items.filter((item) => !oldKeys.includes(item.lineId)).map(({ lineId, id, ...item }) => item)
+  let products = database.products
+  const kept = []
+  const movementQuantity = new Map()
+  oldItems.forEach((item, index) => {
+    const change = submitted.get(oldKeys[index])
+    const quantity = change ? positiveQuantity(change.quantity) : 0
+    const unitCost = change ? amountOf(change.unitCost ?? item.unitCost) : Number(item.unitCost || 0)
+    const salePrice = change ? amountOf(change.salePrice ?? item.salePrice ?? 0) : 0
+    const returned = database.supplierReturns.filter((entry) => entry.purchaseId === purchase.id && (entry.purchaseItemId ? entry.purchaseItemId === item.lineId : entry.productId === item.productId)).reduce((sum, entry) => sum + Number(entry.quantity || 0), 0)
+    if (quantity < returned) throw new Error(`${item.productName || 'This item'} already has ${returned} returned to the supplier.`)
+    const product = products.find((entry) => entry.id === item.productId)
+    if (!product) throw new Error(`${item.productName || 'A delivery item'} is no longer in stock records.`)
+    const stock = Number(product.stockQuantity || 0)
+    const nextStock = stock + quantity - Number(item.quantity || 0)
+    if (nextStock < Number(product.reservedQuantity || 0)) throw new Error(`${item.productName || product.name}: some of this stock is already sold or reserved, so the quantity cannot go that low.`)
+    const value = stock * Number(product.averageCost || 0) - Number(item.quantity || 0) * Number(item.unitCost || 0) + quantity * unitCost
+    const text = (key, fallback) => change?.[key] == null ? fallback : String(change[key]).trim()
+    products = products.map((entry) => entry.id !== product.id ? entry : {
+      ...entry,
+      stockQuantity: nextStock,
+      averageCost: nextStock > 0 && value >= 0 ? value / nextStock : unitCost,
+      ...(change ? { name: text('productName', entry.name) || entry.name, code: text('code', text('articleNumber', entry.code)) || entry.code, salePrice: salePrice || Number(entry.salePrice || 0), size: text('size', entry.size), season: text('season', entry.season), rackLocation: text('rackLocation', entry.rackLocation), arrivalDate: entry.purchaseId === purchase.id ? date : entry.arrivalDate } : {}),
+      ...(change && entry.productType === 'tan' ? { buyPricePerMeter: unitCost / Number(entry.metersPerTan || 1), salePricePerMeter: (salePrice || Number(entry.salePrice || 0)) / Number(entry.metersPerTan || 1) } : {}),
+    })
+    if (change) kept.push({ ...item, lineId: oldKeys[index], quantity, unitCost, salePrice, productName: text('productName', item.productName) || item.productName, code: text('code', text('articleNumber', item.code)) || item.code, size: text('size', item.size), season: text('season', item.season), rackLocation: text('rackLocation', item.rackLocation), padNumber: text('padNumber', item.padNumber), ...(item.productType === 'tan' ? { buyPricePerMeter: unitCost / Number(item.metersPerTan || 1), salePricePerMeter: salePrice / Number(item.metersPerTan || 1) } : {}) })
+    const pending = movementQuantity.get(item.productId) || []
+    movementQuantity.set(item.productId, [...pending, quantity])
+  })
+  const stockMovements = database.stockMovements.flatMap((entry) => {
+    if (entry.type !== 'purchase' || entry.referenceId !== purchase.id || !movementQuantity.get(entry.productId)?.length) return [entry]
+    const quantity = movementQuantity.get(entry.productId).shift()
+    return quantity ? [{ ...entry, quantity, date }] : []
+  })
+  const base = { ...purchase, date, padNumber: input.padNumber == null ? purchase.padNumber : String(input.padNumber).trim(), items: kept, total: money(kept.reduce((sum, item) => sum + item.quantity * item.unitCost, 0)), due: 0 }
+  let working = { ...database, products, stockMovements, purchases: database.purchases.map((entry) => entry.id === purchase.id ? base : entry) }
+  let current = base
+  if (added.length) {
+    const result = addItemsToPurchase(working, base, added)
+    working = result.database
+    current = result.purchase
+  }
+  const cash = amountOf(input.payments?.cash ?? purchase.payments?.cash ?? 0)
+  const bank = amountOf(input.payments?.bank ?? purchase.payments?.bank ?? 0)
+  const cheque = amountOf(input.payments?.cheque ?? purchase.payments?.cheque ?? 0)
+  if (cash + bank + cheque > current.total + 0.005) throw new Error('Combined payments cannot exceed the purchase total.')
+  const linked = working.cheques.filter((entry) => entry.sourceType === 'purchase' && entry.referenceId === purchase.id)
+  const active = linked.filter((entry) => entry.status !== 'Cancelled')
+  const rows = (Array.isArray(input.cheques) ? input.cheques : []).filter((entry) => Number(entry.amount) > 0)
+  const chequeText = (list) => JSON.stringify(list.map((entry) => [String(entry.number || '').trim(), String(entry.bank || '').trim(), Number(entry.amount), String(entry.issued || ''), String(entry.expectedClearanceDate || '')]))
+  const chequesChanged = Array.isArray(input.cheques) && chequeText(rows) !== chequeText(active)
+  if (chequesChanged && active.some((entry) => entry.status !== 'Pending' || Number(entry.paidOutsideChequeAmount || 0) > 0)) throw new Error('A cheque on this delivery is already in progress. Change it in the cheque register.')
+  if (chequesChanged && rows.some((entry) => !String(entry.number || '').trim() || !String(entry.bank || '').trim())) throw new Error('Each cheque needs a number, bank and positive amount.')
+  if ((chequesChanged || !active.length) && Math.abs(rows.reduce((sum, entry) => sum + Number(entry.amount), 0) - cheque) > 0.005) throw new Error('Cheque entries must add up to the cheque payment amount.')
+  const bankDetails = bank > 0 ? { bankName: String(input.bankDetails?.bankName ?? purchase.bankDetails?.bankName ?? '').trim(), accountNumber: String(input.bankDetails?.accountNumber ?? purchase.bankDetails?.accountNumber ?? '').trim(), amount: bank } : null
+  if (bankDetails && !bankDetails.bankName) throw new Error('Select a bank/account or enter a bank name for the bank payment.')
+  const supplier = working.suppliers.find((entry) => entry.id === purchase.supplierId)
+  const cheques = chequesChanged
+    ? [...rows.map((entry) => record('cheque', { direction: 'given', partyType: 'supplier', partyId: supplier?.id, party: supplier?.name || '', number: String(entry.number).trim(), bank: String(entry.bank).trim(), amount: Number(entry.amount), issued: dateOf(entry.issued || date), expectedClearanceDate: entry.expectedClearanceDate || '', referenceId: purchase.id, sourceType: 'purchase', appliedToBalance: true, status: 'Pending' })), ...working.cheques.filter((entry) => !active.includes(entry))]
+    : working.cheques
+  // Payments follow the delivery's split. What was later paid for a cheque in cash or bank has its own entry.
+  const settledOutside = active.reduce((sum, entry) => sum + Number(entry.paidOutsideChequeAmount || 0), 0)
+  let payments = working.payments.filter((entry) => !(entry.type === 'supplier-payment' && entry.referenceId === purchase.id && ['cash', 'bank', 'cheque'].includes(entry.method)))
+  if (supplier) for (const [method, amount] of [['cash', cash], ['bank', bank], ['cheque', money(cheque - settledOutside)]]) {
+    if (amount > 0) payments = addPayment({ ...working, payments }, { type: 'supplier-payment', method, amount, ...(method === 'bank' ? { bankDetails } : {}), supplierId: supplier.id, referenceId: purchase.id, date })
+  }
+  const due = Math.max(0, money(current.total - cash - bank - cheque))
+  const updated = { ...current, payments: { cash, bank, cheque }, bankDetails, cheques: chequesChanged ? rows.map(({ number, bank: chequeBank, amount, issued, expectedClearanceDate }) => ({ number, bank: chequeBank, amount: Number(amount), issued, expectedClearanceDate: expectedClearanceDate || '' })) : purchase.cheques || [], paid: cash + bank + cheque, due }
+  // addItemsToPurchase already put the new items' cost on the supplier; the rest is the difference.
+  const alreadyAdded = Number(current.due || 0)
+  const suppliers = supplier ? updateBalance(working.suppliers, supplier.id, due - Number(purchase.due || 0) - alreadyAdded) : working.suppliers
+  const next = { ...working, suppliers, payments, cheques, purchases: working.purchases.map((entry) => entry.id === purchase.id ? updated : entry), auditHistory: addAudit(database, 'purchase-update', purchase.id, `Delivery ${receivingLabel(purchase)} updated`) }
+  return { database: next, record: updated }
 }

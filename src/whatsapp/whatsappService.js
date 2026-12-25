@@ -99,6 +99,15 @@ async function startSession(userId) {
   return entry
 }
 
+async function loadLinkedIds() {
+  if (linkedIds) return
+  const linked = new Set()
+  for (const id of await listSavedWhatsAppUserIds()) {
+    if (isLinked((await useStoredAuthState(id)).state.creds)) linked.add(id)
+  }
+  linkedIds = linked
+}
+
 export const whatsappService = {
   diagnostics: () => ({ linked: linkedIds?.size ?? null, sessions: [...sessions.values()].map((entry) => ({ status: entry.status, error: entry.error })), history }),
   async getStatus(userId) {
@@ -164,15 +173,14 @@ export const whatsappService = {
     if (!jid) throw new Error('A valid WhatsApp recipient number is required.')
     return entry.socket.sendMessage(jid, { document: buffer, mimetype: 'application/pdf', fileName: String(fileName || 'document.pdf'), caption: caption ? String(caption) : undefined })
   },
+  // The account whose phone sends a user's messages: their own when linked, otherwise the shop's.
+  async senderFor(userId) {
+    await loadLinkedIds()
+    return linkedIds.has(userId) ? userId : [...linkedIds][0] || null
+  },
   // Connects every linked account that is not connected. Returns whether there are any.
   async keepConnected() {
-    if (!linkedIds) {
-      const linked = new Set()
-      for (const id of await listSavedWhatsAppUserIds()) {
-        if (isLinked((await useStoredAuthState(id)).state.creds)) linked.add(id)
-      }
-      linkedIds = linked
-    }
+    await loadLinkedIds()
     for (const id of linkedIds) {
       if (!sessions.get(id)?.timer) await startSession(id)
     }

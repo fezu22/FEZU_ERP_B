@@ -21,6 +21,7 @@ export function whatsappJob(command, record, database) {
     customers: database.customers.filter((entry) => wanted.has(entry.id)),
     sales: database.sales.filter((entry) => wanted.has(entry.customerId)),
     payments: database.payments.filter((entry) => wanted.has(entry.customerId)),
+    returns: (database.returns || []).filter((entry) => wanted.has(entry.customerId)),
     accountAdjustments: (database.accountAdjustments || []).filter((entry) => wanted.has(entry.customerId)),
   }
 }

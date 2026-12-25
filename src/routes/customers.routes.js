@@ -39,6 +39,7 @@ customersRouter.get('/:id/statement', (req, res) => {
 
 customersRouter.post('/', mutate('create-customer'))
 customersRouter.patch('/:id', mutate('update-account', { status: 200, input: (req) => ({ ...req.body, accountType: 'customer', accountId: req.params.id }) }))
+customersRouter.delete('/:id', mutate('remove-account', { status: 200, input: (req) => ({ accountType: 'customer', accountId: req.params.id }) }))
 customersRouter.post('/:id/payments', mutate('account-payment', { input: (req) => ({ ...req.body, accountType: 'customer', accountId: req.params.id }) }))
 customersRouter.post('/:id/adjustments', mutate('balance-adjustment', { input: (req) => ({ ...req.body, customerId: req.params.id }) }))
 customersRouter.post('/recovery/bulk', mutate('bulk-recovery'))

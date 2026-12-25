@@ -147,10 +147,15 @@ function describeAuditType(type, description = '') {
   return { module, action }
 }
 
-export async function runCommand(command, input = {}, actor = null) {
+// `onUnchanged` is called when the command had already been saved, as when a save is sent twice.
+export async function runCommand(command, input = {}, actor = null, onUnchanged = null) {
   return withLock(async () => {
     const current = await getSnapshot()
     const result = runDatabaseCommand(current, command, input, { actor })
+    if (result.database === current) {
+      onUnchanged?.()
+      return result.record
+    }
     if (actor && command !== 'restore-backup') {
       const previousIds = new Set((current.auditHistory || []).map((entry) => entry.id))
       result.database.auditHistory = result.database.auditHistory.map((entry) => {

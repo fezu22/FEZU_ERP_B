@@ -15,7 +15,7 @@ function todayPK() {
   return new Date().toLocaleDateString('en-PK', { timeZone: 'Asia/Karachi', year: 'numeric', month: 'short', day: 'numeric' })
 }
 
-function buildTransactions(sales, payments, adjustments = []) {
+function buildTransactions(sales, payments, adjustments = [], returns = []) {
   const transactions = []
   for (const sale of sales) {
     const total = Number(sale.total || 0)
@@ -33,6 +33,10 @@ function buildTransactions(sales, payments, adjustments = []) {
     const added = entry.direction === 'debit'
     const amount = Number(entry.amount || 0)
     transactions.push({ date: entry.date || entry.createdAt, type: added ? 'Balance added' : 'Balance reduced', typeUr: added ? '\u0628\u0642\u0627\u06cc\u0627 \u0645\u06cc\u06ba \u0627\u0636\u0627\u0641\u06c1' : '\u0628\u0642\u0627\u06cc\u0627 \u0645\u06cc\u06ba \u06a9\u0645\u06cc', number: '', debit: added ? amount : 0, credit: added ? 0 : amount })
+  }
+  for (const entry of returns) {
+    if (entry.refundType !== 'khata') continue
+    transactions.push({ date: entry.date || entry.createdAt, type: 'Return', typeUr: 'واپسی', number: entry.saleNumber || '', debit: 0, credit: Number(entry.amount || 0) })
   }
   transactions.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))
   return transactions
@@ -77,6 +81,7 @@ function buildSaleAddedMessage(record, customer, shopName) {
   if (paid > 0) L.push(`\u0627\u062f\u0627:  ${formatCurrency(paid)}`)
   if (unpaid > 0) L.push(`\u0628\u0627\u0642\u06cc:  ${formatCurrency(unpaid)}`)
   if (record.number) L.push(`\u0628\u0644 \u0646\u0645\u0628\u0631:  #${record.number}`)
+  if (record.date) L.push(`بل کی تاریخ:  ${record.date}`)
   L.push('')
   if (balance > 0) {
     L.push(`\u06a9\u0644 \u0628\u0627\u0642\u06cc \u0631\u0642\u0645:  *${formatCurrency(balance)}*`)
@@ -293,7 +298,8 @@ async function sendPaymentReceived(userId, payment, database, shopName) {
   const transactions = buildTransactions(
     (database.sales || []).filter((entry) => entry.customerId === customer.id),
     (database.payments || []).filter((entry) => entry.customerId === customer.id && entry.type === 'customer-payment'),
-    (database.accountAdjustments || []).filter((entry) => entry.customerId === customer.id)
+    (database.accountAdjustments || []).filter((entry) => entry.customerId === customer.id),
+    (database.returns || []).filter((entry) => entry.customerId === customer.id)
   )
   const pdfBuffer = await generateStatementPDF(customer, transactions, shopName)
   const fileName = `Statement_${customer.name.replace(/[^a-zA-Z0-9]/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`
@@ -302,8 +308,11 @@ async function sendPaymentReceived(userId, payment, database, shopName) {
 
 export async function sendCustomerWhatsAppNotification(command, record, actor) {
   if (!actor?._id) return
-  const userId = String(actor._id)
   try {
+    // Staff bills go out through the shop's linked phone, whoever linked it.
+    const userId = await whatsappService.senderFor(String(actor._id))
+    if (!userId) return
+
     const database = whatsappJob(command, record, await getSnapshot())
     if (!database) return
     const settings = database.settings || {}
@@ -328,12 +337,14 @@ export async function sendCustomerWhatsAppNotification(command, record, actor) {
       const phone = customer.phone || customer.mobile || customer.whatsapp || ''
       const normalized = normalizeWhatsAppNumber(phone)
       if (!normalized) return
+      if (record.customerCreated) await whatsappService.sendTextMessage(userId, normalized, buildCustomerCreatedMessage({ ...customer, balance: 0, openingBalance: 0 }, shopName))
       const message = buildSaleAddedMessage(record, customer, shopName)
       await whatsappService.sendTextMessage(userId, normalized, message)
       const transactions = buildTransactions(
         (database.sales || []).filter((s) => s.customerId === record.customerId),
         (database.payments || []).filter((p) => p.customerId === record.customerId && p.type === 'customer-payment'),
-        (database.accountAdjustments || []).filter((entry) => entry.customerId === record.customerId)
+        (database.accountAdjustments || []).filter((entry) => entry.customerId === record.customerId),
+        (database.returns || []).filter((entry) => entry.customerId === record.customerId)
       )
       const pdfBuffer = await generateStatementPDF(customer, transactions, shopName)
       const fileName = `Statement_${customer.name.replace(/[^a-zA-Z0-9]/g, '_')}_${String(new Date().toISOString()).slice(0, 10)}.pdf`

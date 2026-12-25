@@ -34,5 +34,7 @@ productsRouter.get('/:id', (req, res) => {
 
 productsRouter.post('/', mutate('create-product'))
 productsRouter.post('/stock-audit', mutate('stock-audit'))
+productsRouter.post('/defective', mutate('defective-stock'))
+productsRouter.delete('/:id', mutate('archive-product', { status: 200, input: (req) => ({ productId: req.params.id }) }))
 productsRouter.patch('/:id', mutate('update-product', { status: 200, input: (req) => ({ ...req.body, productId: req.params.id }) }))
 productsRouter.post('/:id/adjust-stock', mutate('adjust-stock', { input: (req) => ({ ...req.body, productId: req.params.id }) }))
