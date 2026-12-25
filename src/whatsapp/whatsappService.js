@@ -7,6 +7,14 @@ import { listSavedWhatsAppUserIds, loadBaileys, useStoredAuthState } from './aut
 
 const sessions = new Map()
 let linkedIds = null
+const history = []
+
+// Cloudflare does not keep every log line written between requests, so the last ones stay here.
+function note(message) {
+  console.log(message)
+  history.push(`${new Date().toISOString()} ${message}`)
+  if (history.length > 30) history.shift()
+}
 
 // SVG, because Cloudflare has nothing to draw a PNG with.
 export const qrImage = async (text) => `data:image/svg+xml;base64,${Buffer.from(await QRCode.toString(text, { type: 'svg', width: 320 })).toString('base64')}`
@@ -59,7 +67,7 @@ async function startSession(userId) {
       }
       if (update.connection === 'open') {
         entry.status = 'connected'; entry.qrDataUrl = null; entry.error = null
-        console.log('WhatsApp connected')
+        note('WhatsApp connected')
         linkedIds?.add(id)
         keepWorkerAwake()
         entry.phoneNumber = String(sock.user?.id || '').split(':')[0].split('@')[0] || null
@@ -67,7 +75,7 @@ async function startSession(userId) {
       if (update.connection === 'close') {
         const code = new Boom(update.lastDisconnect?.error).output?.statusCode
         entry.socket = null; entry.qrDataUrl = null; entry.phoneNumber = null
-        console.log(`WhatsApp connection closed (${code})`)
+        note(`WhatsApp connection closed (${code})`)
         if (code === DisconnectReason.loggedOut) {
           entry.status = 'not_linked'
           linkedIds?.delete(id)
@@ -86,12 +94,13 @@ async function startSession(userId) {
     })
   } catch (error) {
     entry.status = 'not_linked'; entry.error = error?.message || 'Could not start WhatsApp connection.'
-    console.error(`WhatsApp initialization failed for user ${id}:`, error?.message || error)
+    note(`WhatsApp initialization failed: ${error?.message || error}`)
   }
   return entry
 }
 
 export const whatsappService = {
+  diagnostics: () => ({ linked: linkedIds?.size ?? null, sessions: [...sessions.values()].map((entry) => ({ status: entry.status, error: entry.error })), history }),
   async getStatus(userId) {
     const id = String(userId || '')
     let entry = sessions.get(id)

@@ -3,6 +3,7 @@ import express, { Router } from 'express'
 import { env } from '../config/env.js'
 import { all, batch, statement } from '../db/client.js'
 import { errorHandler, notFound } from '../middleware/errorHandler.js'
+import { whatsappService } from '../whatsapp/whatsappService.js'
 
 export const internalRouter = Router()
 
@@ -32,6 +33,8 @@ internalRouter.post('/whatsapp-auth', async (req, res) => {
   await batch(statements)
   res.json({ ok: true })
 })
+
+internalRouter.get('/whatsapp-status', (_req, res) => res.json(whatsappService.diagnostics()))
 
 internalRouter.use(notFound)
 internalRouter.use(errorHandler)
