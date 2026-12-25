@@ -7,6 +7,9 @@ import { formatWhatsAppJid } from '../src/utils/whatsappPhone.js'
 
 const sessions = new Map()
 
+// Linking by QR code fills in `account` but leaves `registered` false.
+export const isLinked = (creds) => Boolean(creds.registered || creds.account)
+
 function publicStatus(entry) {
   return {
     status: entry?.status || 'not_linked',
@@ -47,11 +50,13 @@ async function startSession(userId) {
       }
       if (update.connection === 'open') {
         entry.status = 'connected'; entry.qrDataUrl = null; entry.error = null
+        console.log('WhatsApp connected')
         entry.phoneNumber = String(sock.user?.id || '').split(':')[0].split('@')[0] || null
       }
       if (update.connection === 'close') {
         const code = new Boom(update.lastDisconnect?.error).output?.statusCode
         entry.socket = null; entry.qrDataUrl = null; entry.phoneNumber = null
+        console.log(`WhatsApp connection closed (${code})`)
         if (code === DisconnectReason.loggedOut) {
           entry.status = 'not_linked'
           try { await auth.clearState() } catch (error) { console.error('WhatsApp auth cleanup failed:', error.message) }
@@ -81,7 +86,7 @@ export const whatsappService = {
     if (!entry) {
       try {
         const auth = await useStoredAuthState(id)
-        if (auth.state.creds.registered) entry = await startSession(id)
+        if (isLinked(auth.state.creds)) entry = await startSession(id)
       } catch (error) { return { ...publicStatus(null), error: error.message } }
     }
     return publicStatus(entry)
@@ -109,7 +114,7 @@ export const whatsappService = {
     if (!entry || (entry.status !== 'connected' && entry.status !== 'connecting')) {
       try {
         const auth = await useStoredAuthState(id)
-        if (auth.state.creds.registered) {
+        if (isLinked(auth.state.creds)) {
           console.log(`[WhatsApp] Auto-restoring session for user ${id}`)
           entry = await startSession(id)
         }
@@ -144,7 +149,7 @@ export const whatsappService = {
     for (const id of ids) {
       try {
         const auth = await useStoredAuthState(id)
-        if (!auth.state.creds.registered) continue
+        if (!isLinked(auth.state.creds)) continue
         await startSession(id); count += 1
       } catch (error) { console.error(`WhatsApp restore failed for user ${id}:`, error.message) }
     }

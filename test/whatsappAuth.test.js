@@ -32,3 +32,9 @@ test('The WhatsApp login survives a restart, skips message secrets and is remove
     server.close()
   }
 })
+
+test('An account linked by QR code counts as linked', async () => {
+  const { isLinked } = await import('../whatsapp-service/whatsappService.js')
+  assert.equal(isLinked({ registered: false, account: { details: 'x' } }), true)
+  assert.equal(isLinked({ registered: false }), false)
+})
