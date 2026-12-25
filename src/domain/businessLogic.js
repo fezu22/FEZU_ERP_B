@@ -279,6 +279,7 @@ export function createSale(original, originalInput) {
     customerAddress: input.customerAddress || resolved.customer?.address || '',
     ...(idempotencyKey ? { idempotencyKey } : {}),
     ...(resolved.created ? { customerCreated: true } : {}),
+    previousBalance: Number(resolved.customer?.balance || 0),
     padInvoiceNumber: input.padInvoiceNumber || input.paidInvoiceNumber || '',
     items: [...saleItems, ...returnItems.map(({ originalSale, originalItem, quantity, condition, amount }) => ({ lineId: makeId('line'), productId: originalItem.productId, code: originalItem.code, name: `Return · ${originalItem.name}`, productType: originalItem.productType || 'suit', tanType: originalItem.tanType || '', batchNumber: originalItem.batchNumber || '', metersPerTan: originalItem.metersPerTan, quantity, price: -amount / quantity / (originalItem.productType === 'tan' ? Number(originalItem.metersPerTan || 1) : 1), unitPrice: -amount / quantity / (originalItem.productType === 'tan' ? Number(originalItem.metersPerTan || 1) : 1), unitCostAtSale: Number(originalItem.unitCostAtSale || 0), lineTotal: -amount, isReturn: true, returnCondition: condition, originalSaleId: originalSale.id, originalSaleLineId: originalItem.lineId })), ...bulkReturns, ...oldReturns.map((item) => ({ lineId: makeId('line'), productId: null, code: item.code, name: `Return · ${item.name}`, productType: 'suit', tanType: '', batchNumber: item.batchNumber, quantity: item.quantity, price: -item.value, unitPrice: -item.value, unitCostAtSale: item.cost, lineTotal: -item.amount, isReturn: true, oldItemReturn: true, returnCondition: item.condition }))],
     subtotal,
@@ -1519,6 +1520,12 @@ export function receiveInstallmentPayment(database, input) {
 export function updateProductDetails(database, input) {
   const product = database.products.find((entry) => entry.id === input.productId)
   if (!product) throw new Error('Product could not be found.')
+  const stockQuantity = input.stockQuantity == null || input.stockQuantity === '' ? Number(product.stockQuantity || 0) : nonnegativeWholeQuantity(input.stockQuantity)
+  const change = stockQuantity - Number(product.stockQuantity || 0)
+  if (change && input.expectedStockQuantity != null && Number(input.expectedStockQuantity) !== Number(product.stockQuantity || 0)) throw new Error('This stock changed on another screen. Close it and open it again.')
+  if (stockQuantity < Number(product.reservedQuantity || 0)) throw new Error('Stock cannot be reduced below the amount reserved for held orders.')
+  const tan = input.productType == null ? product.productType === 'tan' : input.productType === 'tan'
+  if (tan && input.productType != null && !(Number(input.metersPerTan) > 0)) throw new Error('Enter valid meters per Tan.')
   const updated = {
     ...product,
     name: input.name == null ? product.name : String(input.name).trim(),
@@ -1529,10 +1536,17 @@ export function updateProductDetails(database, input) {
     averageCost: input.averageCost == null ? product.averageCost : amountOf(input.averageCost),
     labels: input.labels == null ? product.labels || [] : input.labels,
     active: input.active == null ? product.active : Boolean(input.active),
+    stockQuantity,
+    season: input.season == null ? product.season : String(input.season).trim(),
+    brandName: input.brandName == null ? product.brandName : String(input.brandName).trim(),
+    ...(input.productType == null ? {} : tan
+      ? { productType: 'tan', tanType: String(input.tanType || '').trim(), metersPerTan: Number(input.metersPerTan), buyPricePerMeter: amountOf(input.buyPricePerMeter ?? 0), salePricePerMeter: amountOf(input.salePricePerMeter ?? 0) }
+      : { productType: 'suit', tanType: '', metersPerTan: undefined, buyPricePerMeter: undefined, salePricePerMeter: undefined }),
     size: input.size == null ? product.size : String(input.size).trim(),
     color: input.color == null ? product.color : String(input.color).trim(),
   }
-  const next = { ...database, products: database.products.map((entry) => entry.id === product.id ? updated : entry), auditHistory: addAudit(database, 'product-update', product.id, `Product ${updated.name} updated`) }
+  const stockMovements = change ? addMovement(database, { productId: product.id, type: 'adjustment', quantity: change, referenceId: product.id, date: dateOf(), note: 'Stock details edited' }) : database.stockMovements
+  const next = { ...database, stockMovements, products: database.products.map((entry) => entry.id === product.id ? updated : entry), auditHistory: addAudit(database, 'product-update', product.id, `Product ${updated.name} updated`) }
   return { database: next, record: updated }
 }
 

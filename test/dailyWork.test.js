@@ -153,3 +153,10 @@ test('An edited walk-in bill can be put on a customer\'s khata and moved to its 
   assert.deepEqual([balance(state, edited.customerId), balance(state, 'c1')], [0, 300])
   ledgerMatches(state, 'customer', 'c1'); ledgerMatches(state, 'customer', edited.customerId)
 })
+
+test('Editing a stock item changes its quantity and records the movement', () => {
+  const state = { db: start() }
+  const saved = run(state, 'update-product', { productId: 'p1', name: 'Lawn', stockQuantity: '15', expectedStockQuantity: 20, season: 'Summer', productType: 'suit' })
+  assert.deepEqual([saved.stockQuantity, saved.season], [15, 'Summer'])
+  assert.equal(state.db.stockMovements.at(-1).quantity, -5)
+})
