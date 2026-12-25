@@ -13,7 +13,8 @@
   // Cheque reminders fall due at midnight in Karachi, which is always on the hour.
   "triggers": { "crons": ["1 * * * *"] },
   "vars": {
-    "CORS_ORIGIN": "https://fezu-rp.pages.dev,https://main-eyx4uw.fezu-rp.pages.dev"
+    "CORS_ORIGIN": "https://fezu-rp.pages.dev,https://main-eyx4uw.fezu-rp.pages.dev",
+    "WHATSAPP_SERVICE_URL": "https://fezu-whatsapp-production.up.railway.app"
   }
-  // Secrets: JWT_SECRET, INTERNAL_SECRET, WHATSAPP_SERVICE_URL
+  // Secrets: JWT_SECRET, INTERNAL_SECRET
 }

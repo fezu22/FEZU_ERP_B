@@ -32,7 +32,7 @@ All business routes require a bearer token and the corresponding user permission
 
 ## Deployment
 
-- API: set the secrets `JWT_SECRET`, `INTERNAL_SECRET` and `WHATSAPP_SERVICE_URL` on the Worker, run `npx wrangler d1 migrations apply fezu-erp --remote`, then `npm run deploy`. `CORS_ORIGIN` in `wrangler.jsonc` lists the allowed websites.
+- API: set the secrets `JWT_SECRET` and `INTERNAL_SECRET` on the Worker, run `npx wrangler d1 migrations apply fezu-erp --remote`, then `npm run deploy`. `CORS_ORIGIN` in `wrangler.jsonc` lists the allowed websites.
 - WhatsApp service: any Node host that is always on, started with `npm start`. It needs `API_URL` and `INTERNAL_SECRET`.
 - Frontend: set `VITE_API_URL` to the Worker address ending in `/api`.
 

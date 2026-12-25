@@ -1,6 +1,7 @@
 import { MongoClient } from 'mongodb'
 import { ARRAY_COLLECTIONS, OBJECT_KEYS } from '../src/models/documents.js'
 import { callApi } from './api.js'
+import { UNUSED_TYPES } from './authState.js'
 
 const PART = 500
 
@@ -32,7 +33,7 @@ export async function copyFromMongo() {
       ['notifications', 'notifications', withId],
       ['whatsapp-auth', 'whatsappauths', ({ key, value }) => ({ key, value })],
     ]) {
-      const rows = (await read(collection)).map(map)
+      const rows = (await read(collection)).map(map).filter(({ key = '' }) => !UNUSED_TYPES.some((type) => key.includes(`:key:${type}:`)))
       for (let index = 0; index === 0 || index < rows.length; index += PART) {
         await callApi(`/import/${part}`, { rows: rows.slice(index, index + PART), reset: index === 0 })
       }

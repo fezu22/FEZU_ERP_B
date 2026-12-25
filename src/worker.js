@@ -31,6 +31,13 @@ export class ShopApi extends DurableObject {
 const shop = (env) => env.SHOP.get(env.SHOP.idFromName('shop'), { locationHint: 'apac' })
 
 export default {
-  fetch: (request, env) => shop(env).fetch(request),
+  fetch(request, env) {
+    // The WhatsApp login changes often and needs none of the shop data in memory.
+    if (new URL(request.url).pathname === '/internal/whatsapp-auth') {
+      setDatabase(env.DB)
+      return handleAsNodeRequest(PORT, request)
+    }
+    return shop(env).fetch(request)
+  },
   scheduled: (_event, env, ctx) => ctx.waitUntil(shop(env).deliverNotifications()),
 }
