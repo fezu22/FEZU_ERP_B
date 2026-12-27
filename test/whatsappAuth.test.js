@@ -29,3 +29,11 @@ test('An account linked by QR code counts as linked', async () => {
   assert.equal(isLinked({ registered: false, account: { details: 'x' } }), true)
   assert.equal(isLinked({ registered: false }), false)
 })
+
+test('the reason WhatsApp closed a connection is read from its error', async () => {
+  const { Boom } = await import('@hapi/boom')
+  const { closeCode } = await import('../src/whatsapp/whatsappService.js')
+  assert.equal(closeCode({ lastDisconnect: { error: new Boom('Connection Failure', { statusCode: 401, data: { reason: '401' } }) } }), 401)
+  assert.equal(closeCode({ lastDisconnect: { error: new Error('Lost') } }), undefined)
+  assert.equal(closeCode({}), undefined)
+})
