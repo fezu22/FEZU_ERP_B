@@ -1,6 +1,5 @@
-import { getSnapshot } from '../store/snapshotStore.js'
 import { whatsappService } from './whatsappService.js'
-import { receivedPayments, whatsappJob } from '../domain/whatsappEvents.js'
+import { customerNews, khataEntries } from '../domain/whatsappEvents.js'
 import { normalizeWhatsAppNumber } from '../utils/whatsappPhone.js'
 
 // The Worker hands in the font files.
@@ -13,33 +12,6 @@ function formatCurrency(value) {
 
 function todayPK() {
   return new Date().toLocaleDateString('en-PK', { timeZone: 'Asia/Karachi', year: 'numeric', month: 'short', day: 'numeric' })
-}
-
-function buildTransactions(sales, payments, adjustments = [], returns = []) {
-  const transactions = []
-  for (const sale of sales) {
-    const total = Number(sale.total || 0)
-    const paid = Number(sale.paid || sale.amountPaid || 0)
-    const unpaid = total - paid
-    if (unpaid <= 0) continue
-    transactions.push({ date: sale.date || sale.createdAt, type: 'Sale (credit)', typeUr: '\u0641\u0631\u0648\u062e\u062a (\u0627\u062f\u06be\u0627\u0631)', number: sale.number || '', debit: unpaid, credit: 0 })
-  }
-  for (const payment of payments) {
-    const method = payment.method || 'cash'
-    const methodUr = method === 'bank' ? '\u0628\u06cc\u0646\u06a9' : '\u0646\u0642\u062f'
-    transactions.push({ date: payment.date || payment.createdAt, type: `Payment (${method})`, typeUr: `\u0627\u062f\u0627\u0626\u06cc\u06af\u06cc (${methodUr})`, number: '', debit: 0, credit: Number(payment.amount || 0) })
-  }
-  for (const entry of adjustments) {
-    const added = entry.direction === 'debit'
-    const amount = Number(entry.amount || 0)
-    transactions.push({ date: entry.date || entry.createdAt, type: added ? 'Balance added' : 'Balance reduced', typeUr: added ? '\u0628\u0642\u0627\u06cc\u0627 \u0645\u06cc\u06ba \u0627\u0636\u0627\u0641\u06c1' : '\u0628\u0642\u0627\u06cc\u0627 \u0645\u06cc\u06ba \u06a9\u0645\u06cc', number: '', debit: added ? amount : 0, credit: added ? 0 : amount })
-  }
-  for (const entry of returns) {
-    if (entry.refundType !== 'khata') continue
-    transactions.push({ date: entry.date || entry.createdAt, type: 'Return', typeUr: 'واپسی', number: entry.saleNumber || '', debit: 0, credit: Number(entry.amount || 0) })
-  }
-  transactions.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))
-  return transactions
 }
 
 function buildCustomerCreatedMessage(record, shopName) {
@@ -64,68 +36,60 @@ function buildCustomerCreatedMessage(record, shopName) {
   return L.join('\n')
 }
 
-function buildSaleAddedMessage(record, customer, shopName) {
-  const shop = shopName || 'Fazal Clothes'
-  const balance = Number(customer.balance || 0)
-  const total = Number(record.total || 0)
-  const paid = Number(record.paid || record.amountPaid || 0)
-  const unpaid = total - paid
-  const L = []
-  L.push(`*${shop}*`)
-  L.push(`_${todayPK()}_`)
-  L.push('')
-  L.push(`*${customer.name}* \u06a9\u06d2 \u06a9\u06be\u0627\u062a\u06d2 \u0645\u06cc\u06ba \u0631\u0642\u0645 \u0634\u0627\u0645\u0644 \u06c1\u0648\u0626\u06cc`)
-  L.push(`Amount added to your account`)
-  L.push('')
-  L.push(`\u0628\u0644:  *${formatCurrency(total)}*`)
-  if (paid > 0) L.push(`\u0627\u062f\u0627:  ${formatCurrency(paid)}`)
-  if (unpaid > 0) L.push(`\u0628\u0627\u0642\u06cc:  ${formatCurrency(unpaid)}`)
-  if (record.number) L.push(`\u0628\u0644 \u0646\u0645\u0628\u0631:  #${record.number}`)
-  if (record.date) L.push(`بل کی تاریخ:  ${record.date}`)
-  L.push('')
-  if (balance > 0) {
-    L.push(`\u06a9\u0644 \u0628\u0627\u0642\u06cc \u0631\u0642\u0645:  *${formatCurrency(balance)}*`)
-    L.push(`Total Balance:  *${formatCurrency(balance)}*`)
-  } else if (balance === 0) {
-    L.push(`\u062d\u0633\u0627\u0628 \u0628\u0631\u0627\u0628\u0631 \u06c1\u06d2 / Balance Clear`)
-  }
-  L.push('')
-  L.push(`\ud83d\udcc4 \u0627\u0633\u0679\u06cc\u0679\u0645\u0646\u0679 \u0645\u0646\u0633\u0644\u06a9 \u06c1\u06d2`)
-  L.push('')
-  L.push(`_${shop}_`)
-  return L.join('\n')
+const methodName = (method) => method === 'bank' ? 'بینک / Bank' : 'نقد / Cash'
+const chequeLines = (cheque) => [
+  `چیک کی رقم:  *${formatCurrency(cheque.amount)}*`,
+  ...(cheque.number ? [`چیک نمبر:  ${cheque.number}`] : []),
+  ...(cheque.bank ? [`بینک:  ${cheque.bank}`] : []),
+]
+const billLines = (sale) => {
+  const paid = Number(sale.paid || sale.amountPaid || 0)
+  const unpaid = Number(sale.total || 0) - paid
+  const cheque = Number(sale.payments?.cheque || 0)
+  return [
+    `بل:  *${formatCurrency(sale.total)}*`,
+    ...(paid > 0 ? [`ادا:  ${formatCurrency(paid)}`] : []),
+    ...(cheque > 0 ? [`چیک (کلیئر ہونا باقی):  ${formatCurrency(cheque)}`] : []),
+    ...(unpaid > 0 ? [`باقی:  ${formatCurrency(unpaid)}`] : []),
+    ...(sale.number ? [`بل نمبر:  #${sale.number}`] : []),
+    ...(sale.date ? [`بل کی تاریخ:  ${sale.date}`] : []),
+  ]
 }
 
-function buildPaymentReceivedMessage(record, customer, shopName) {
+// Urdu heading, English heading, then the details of each kind of news.
+const NEWS = {
+  sale: ({ sale }, name) => Number(sale.total || 0) - Number(sale.paid || sale.amountPaid || 0) > 0
+    ? [`${name} کے کھاتے میں رقم شامل ہوئی`, 'Amount added to your account', billLines(sale)]
+    : [`${name} آپ کا بل بن گیا، رقم پوری ادا ہے`, 'Your bill, fully paid', billLines(sale)],
+  'bill-changed': ({ sale, old }, name) => [`${name} آپ کے بل میں تبدیلی ہوئی ہے`, 'Your bill was changed', [`پہلے بل:  ${formatCurrency(old.total)}`, ...billLines(sale)]],
+  'bill-removed': ({ sale }, name) => [`${name} یہ بل آپ کے کھاتے سے ہٹا دیا گیا ہے`, 'This bill was removed from your account', billLines(sale)],
+  payment: ({ payment }, name) => [`${name} سے رقم وصول ہوئی`, 'Payment received', [`رقم:  *${formatCurrency(payment.amount)}*`, `ذریعہ:  ${methodName(payment.method)}`]],
+  adjustment: ({ entry }, name) => entry.direction === 'debit'
+    ? [`${name} کے کھاتے میں رقم شامل ہوئی`, 'Amount added to your account', [`رقم:  *${formatCurrency(entry.amount)}*`]]
+    : [`${name} کے کھاتے سے رقم کم ہوئی`, 'Amount taken off your account', [`رقم:  *${formatCurrency(entry.amount)}*`]],
+  return: ({ entry }, name) => [`${name} آپ کا مال واپس لے لیا گیا`, 'Return received', [
+    ...(entry.itemName ? [`آئٹم:  ${entry.itemName}`] : []),
+    `تعداد:  ${entry.quantity}`,
+    `رقم:  *${formatCurrency(entry.amount)}*`,
+    entry.refundType === 'cash' ? 'رقم نقد واپس کر دی گئی / Refunded in cash' : 'رقم کھاتے سے کم کر دی گئی / Taken off your account',
+    ...(entry.saleNumber ? [`بل نمبر:  #${entry.saleNumber}`] : []),
+  ]],
+  'cheque-received': ({ cheque }, name) => [`${name} سے چیک وصول ہوا`, 'Cheque received', [...chequeLines(cheque), 'چیک کلیئر ہونے پر رقم کھاتے سے کم ہوگی', 'Your balance goes down when the cheque clears']],
+  'cheque-cleared': ({ payment }, name) => [`${name} آپ کا چیک کلیئر ہو گیا`, 'Your cheque cleared', [`رقم:  *${formatCurrency(payment.amount)}*`]],
+  'cheque-returned': ({ cheque }, name) => [`${name} آپ کا چیک واپس (باؤنس) ہو گیا ہے`, 'Your cheque was returned unpaid', chequeLines(cheque)],
+  'cheque-cancelled': ({ cheque }, name) => [`${name} آپ کا چیک منسوخ کر دیا گیا ہے`, 'Your cheque was cancelled', chequeLines(cheque)],
+}
+
+export function buildMessage(news, shopName) {
   const shop = shopName || 'Fazal Clothes'
+  const { customer, kind, statement } = news
+  if (kind === 'welcome') return buildCustomerCreatedMessage(news.newWithBill ? { ...customer, balance: 0, openingBalance: 0 } : customer, shop)
+  const [urdu, english, details] = NEWS[kind](news, `*${customer.name}*`)
   const balance = Number(customer.balance || 0)
-  const amt = Number(record.amount || 0)
-  const method = record.method || 'cash'
-  const L = []
-  L.push(`*${shop}*`)
-  L.push(`_${todayPK()}_`)
-  L.push('')
-  L.push(`*${customer.name}* \u0633\u06d2 \u0631\u0642\u0645 \u0648\u0635\u0648\u0644 \u06c1\u0648\u0626\u06cc`)
-  L.push(`Payment received`)
-  L.push('')
-  L.push(`\u0631\u0642\u0645:  *${formatCurrency(amt)}*`)
-  L.push(`\u0630\u0631\u06cc\u0639\u06c1:  ${method === 'bank' ? 'Bank' : 'Cash'}`)
-  L.push('')
-  if (balance > 0) {
-    L.push(`\u0628\u0627\u0642\u06cc \u0631\u0642\u0645:  *${formatCurrency(balance)}*`)
-    L.push(`Remaining:  *${formatCurrency(balance)}*`)
-  } else if (balance < 0) {
-    L.push(`\u067e\u06cc\u0634\u06af\u06cc:  *${formatCurrency(Math.abs(balance))}*`)
-    L.push(`Advance:  *${formatCurrency(Math.abs(balance))}*`)
-  } else {
-    L.push(`\u2705 \u062d\u0633\u0627\u0628 \u0628\u0631\u0627\u0628\u0631 \u06c1\u06d2`)
-    L.push(`\u2705 Balance Clear`)
-  }
-  L.push('')
-  L.push(`\ud83d\udcc4 \u0627\u0633\u0679\u06cc\u0679\u0645\u0646\u0679 \u0645\u0646\u0633\u0644\u06a9 \u06c1\u06d2`)
-  L.push('')
-  L.push(`_${shop}_`)
-  return L.join('\n')
+  const total = balance > 0 ? [`کل باقی رقم:  *${formatCurrency(balance)}*`, `Total Balance:  *${formatCurrency(balance)}*`]
+    : balance < 0 ? [`پیشگی:  *${formatCurrency(-balance)}*`, `Advance:  *${formatCurrency(-balance)}*`]
+      : ['✅ حساب برابر ہے', '✅ Balance Clear']
+  return [`*${shop}*`, `_${todayPK()}_`, '', urdu, english, '', ...details, '', ...total, '', ...(statement ? ['📄 اسٹیٹمنٹ منسلک ہے', ''] : []), `_${shop}_`].join('\n')
 }
 
 function formatNum(value) {
@@ -286,78 +250,29 @@ export async function generateStatementPDF(customer, transactions, shopName) {
   })
 }
 
-async function sendPaymentReceived(userId, payment, database, shopName) {
-  const customer = database.customers.find((entry) => entry.id === payment.customerId)
-  if (!customer) return
-  const normalized = normalizeWhatsAppNumber(customer.phone || customer.mobile || customer.whatsapp || '')
-  if (!normalized) {
-    console.warn(`WhatsApp payment notification skipped: customer ${customer.id} has no valid phone number.`)
-    return
-  }
-  await whatsappService.sendTextMessage(userId, normalized, buildPaymentReceivedMessage(payment, customer, shopName))
-  const transactions = buildTransactions(
-    (database.sales || []).filter((entry) => entry.customerId === customer.id),
-    (database.payments || []).filter((entry) => entry.customerId === customer.id && entry.type === 'customer-payment'),
-    (database.accountAdjustments || []).filter((entry) => entry.customerId === customer.id),
-    (database.returns || []).filter((entry) => entry.customerId === customer.id)
-  )
-  const pdfBuffer = await generateStatementPDF(customer, transactions, shopName)
-  const fileName = `Statement_${customer.name.replace(/[^a-zA-Z0-9]/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`
-  await whatsappService.sendDocument(userId, normalized, pdfBuffer, fileName)
-}
-
-export async function sendCustomerWhatsAppNotification(command, record, actor) {
+export async function sendCustomerWhatsAppNotification(command, record, actor, { before, after } = {}) {
   if (!actor?._id) return
   try {
+    const news = customerNews(command, record, before, after)
+    if (!news.length) return
     // Staff bills go out through the shop's linked phone, whoever linked it.
     const userId = await whatsappService.senderFor(String(actor._id))
     if (!userId) return
-
-    const database = whatsappJob(command, record, await getSnapshot())
-    if (!database) return
-    const settings = database.settings || {}
-    const shopName = settings.shopName || 'Fazal Clothes'
-
-    // 1. Customer created — welcome message, no PDF
-    if (command === 'create-customer') {
-      const phone = record.phone || record.mobile || record.whatsapp || ''
-      const normalized = normalizeWhatsAppNumber(phone)
-      if (!normalized) return
-      const message = buildCustomerCreatedMessage(record, shopName)
-      await whatsappService.sendTextMessage(userId, normalized, message)
-      return
-    }
-
-    // 2. Sale added to khata (unpaid amount)
-    if (command === 'create-sale' && record.customerId) {
-      const unpaid = Number(record.total || 0) - Number(record.paid || record.amountPaid || 0)
-      if (unpaid <= 0) return
-      const customer = database.customers.find((c) => c.id === record.customerId)
-      if (!customer) return
-      const phone = customer.phone || customer.mobile || customer.whatsapp || ''
-      const normalized = normalizeWhatsAppNumber(phone)
-      if (!normalized) return
-      if (record.customerCreated) await whatsappService.sendTextMessage(userId, normalized, buildCustomerCreatedMessage({ ...customer, balance: 0, openingBalance: 0 }, shopName))
-      const message = buildSaleAddedMessage(record, customer, shopName)
-      await whatsappService.sendTextMessage(userId, normalized, message)
-      const transactions = buildTransactions(
-        (database.sales || []).filter((s) => s.customerId === record.customerId),
-        (database.payments || []).filter((p) => p.customerId === record.customerId && p.type === 'customer-payment'),
-        (database.accountAdjustments || []).filter((entry) => entry.customerId === record.customerId),
-        (database.returns || []).filter((entry) => entry.customerId === record.customerId)
-      )
-      const pdfBuffer = await generateStatementPDF(customer, transactions, shopName)
-      const fileName = `Statement_${customer.name.replace(/[^a-zA-Z0-9]/g, '_')}_${String(new Date().toISOString()).slice(0, 10)}.pdf`
-      await whatsappService.sendDocument(userId, normalized, pdfBuffer, fileName)
-      return
-    }
-
-    // 3. Payment received
-    for (const payment of receivedPayments(command, record, database)) {
+    const shopName = after.settings?.shopName || 'Fazal Clothes'
+    for (const item of news) {
+      const { customer } = item
       try {
-        await sendPaymentReceived(userId, payment, database, shopName)
+        const to = normalizeWhatsAppNumber(customer.phone || customer.mobile || customer.whatsapp || '')
+        if (!to) {
+          console.warn(`WhatsApp notification skipped: customer ${customer.id} has no valid phone number.`)
+          continue
+        }
+        await whatsappService.sendTextMessage(userId, to, buildMessage(item, shopName))
+        if (!item.statement) continue
+        const pdf = await generateStatementPDF(customer, khataEntries(customer, after), shopName)
+        await whatsappService.sendDocument(userId, to, pdf, `Statement_${customer.name.replace(/[^a-zA-Z0-9]/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`)
       } catch (error) {
-        console.error(`WhatsApp payment notification failed for customer ${payment.customerId}:`, error.message)
+        console.error(`WhatsApp customer notification failed for customer ${customer.id}:`, error.message)
       }
     }
   } catch (error) {

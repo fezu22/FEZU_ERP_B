@@ -12,7 +12,7 @@ Read `README.md` for structure and local setup. The website is GitHub `fezu22/FE
 ## Code
 - `src/domain/businessLogic.js`: all shop rules, as functions from old data to new data. The website has a copy of the calculations.
 - `src/routes/*`: call `mutate(...)`, which saves only the changed rows. A repeated save returns the first record.
-- `src/whatsapp/`: separate messages for welcome, khata credit, payment and balance cleared. The PDF statement lists khata entries only, in Urdu and English. WhatsApp must stay connected after one link; never connect the same login from a second place.
+- `src/whatsapp/`: the customer gets a separate message for everything that touches their khata: welcome, bill, bill change, return, payment, balance entry, cheque received / cleared / bounced / cancelled. `src/domain/whatsappEvents.js` decides which. The PDF is sent when the balance moved. The statement lists khata entries only, in Urdu and English. WhatsApp must stay connected after one link; never connect the same login from a second place.
 
 ## Known, not changed
 - Bills entered as one total amount have cost 0, so profit shows too high for them.

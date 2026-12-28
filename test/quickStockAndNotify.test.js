@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { calculateBusinessTotals, createEmptyDatabase, createSale, financialPeriodDatabase, receivePurchase, runDatabaseCommand, validateBackup } from '../src/domain/businessLogic.js'
-import { receivedPayments } from '../src/domain/whatsappEvents.js'
+import { customerNews } from '../src/domain/whatsappEvents.js'
 
 const receive = (database, quantity, date) => receivePurchase(database, { date, items: [{ productName: 'Suits', articleNumber: '', quantity, unitCost: 100, batchNumber: `QUICK-${date}` }], payments: {} }).database
 const bulk = (quantity, price = 200) => ({ bulkItem: true, name: 'Suits', code: '', quantity, price })
@@ -44,13 +44,11 @@ test('Suits returned as a total come off the bill without touching stock', () =>
 test('Single, bulk and installment payments each yield the customer payments to announce', () => {
   const database = createEmptyDatabase()
   database.customers = [{ id: 'a', name: 'A', balance: 500 }, { id: 'b', name: 'B', balance: 500 }]
-  const one = runDatabaseCommand(database, 'account-payment', { accountType: 'customer', accountId: 'a', amount: 50 })
-  assert.deepEqual(receivedPayments('account-payment', one.record, one.database).map((p) => [p.customerId, p.amount]), [['a', 50]])
-  const all = runDatabaseCommand(database, 'bulk-recovery', { items: [{ accountId: 'a', amount: 100 }, { accountId: 'b', amount: 200 }] })
-  assert.deepEqual(receivedPayments('bulk-recovery', all.record, all.database).map((p) => [p.customerId, p.amount]), [['a', 100], ['b', 200]])
+  const paidBy = (from, command, input) => customerNews(command, ...(({ record, database: after }) => [record, from, after])(runDatabaseCommand(from, command, input))).map((n) => [n.kind, n.customerId, n.payment.amount, n.statement])
+  assert.deepEqual(paidBy(database, 'account-payment', { accountType: 'customer', accountId: 'a', amount: 50 }), [['payment', 'a', 50, true]])
+  assert.deepEqual(paidBy(database, 'bulk-recovery', { items: [{ accountId: 'a', amount: 100 }, { accountId: 'b', amount: 200 }] }).sort((x, y) => x[1].localeCompare(y[1])), [['payment', 'a', 100, true], ['payment', 'b', 200, true]])
   const plan = runDatabaseCommand(database, 'create-installment', { customerId: 'a', totalAmount: 300, installmentCount: 3 })
-  const paid = runDatabaseCommand(plan.database, 'installment-payment', { installmentId: plan.record.id, amount: 100 })
-  assert.deepEqual(receivedPayments('installment-payment', paid.record, paid.database).map((p) => [p.customerId, p.amount]), [['a', 100]])
+  assert.deepEqual(paidBy(plan.database, 'installment-payment', { installmentId: plan.record.id, amount: 100 }), [['payment', 'a', 100, true]])
 })
 
 test('A total amount that does not divide evenly is fully paid by that amount', () => {

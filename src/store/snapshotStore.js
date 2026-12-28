@@ -148,7 +148,8 @@ function describeAuditType(type, description = '') {
 }
 
 // `onUnchanged` is called when the command had already been saved, as when a save is sent twice.
-export async function runCommand(command, input = {}, actor = null, onUnchanged = null) {
+// `onSaved` gets the data before and after it.
+export async function runCommand(command, input = {}, actor = null, { onUnchanged, onSaved } = {}) {
   return withLock(async () => {
     const current = await getSnapshot()
     const result = runDatabaseCommand(current, command, input, { actor })
@@ -165,6 +166,7 @@ export async function runCommand(command, input = {}, actor = null, onUnchanged 
       })
     }
     await persistSnapshot(result.database)
+    onSaved?.(current, result.database)
     return result.record
   })
 }
