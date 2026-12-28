@@ -42,6 +42,16 @@ const chequeLines = (cheque) => [
   ...(cheque.number ? [`چیک نمبر:  ${cheque.number}`] : []),
   ...(cheque.bank ? [`بینک:  ${cheque.bank}`] : []),
 ]
+const refundLine = (type) => type === 'cash' ? 'رقم نقد واپس کر دی گئی / Refunded in cash' : 'رقم کھاتے سے کم کر دی گئی / Taken off your account'
+const refundLines = (sale) => [
+  ...(Number(sale.subtotal || 0) > 0 ? [`نیا مال:  ${formatCurrency(sale.subtotal)}`] : []),
+  ...(Number(sale.discount || 0) > 0 ? [`رعایت:  ${formatCurrency(sale.discount)}`] : []),
+  `واپس مال:  ${formatCurrency(sale.returnTotal)}`,
+  `رقم:  *${formatCurrency(sale.refund)}*`,
+  refundLine(sale.refundType),
+  ...(sale.number ? [`بل نمبر:  #${sale.number}`] : []),
+  ...(sale.date ? [`بل کی تاریخ:  ${sale.date}`] : []),
+]
 const billLines = (sale) => {
   const paid = Number(sale.paid || sale.amountPaid || 0)
   const unpaid = Number(sale.total || 0) - paid
@@ -58,7 +68,9 @@ const billLines = (sale) => {
 
 // Urdu heading, English heading, then the details of each kind of news.
 const NEWS = {
-  sale: ({ sale }, name) => Number(sale.total || 0) - Number(sale.paid || sale.amountPaid || 0) > 0
+  sale: ({ sale }, name) => Number(sale.refund || 0) > 0
+    ? [`${name} آپ کا مال واپس لے لیا گیا`, 'Return received', refundLines(sale)]
+    : Number(sale.total || 0) - Number(sale.paid || sale.amountPaid || 0) > 0
     ? [`${name} کے کھاتے میں رقم شامل ہوئی`, 'Amount added to your account', billLines(sale)]
     : [`${name} آپ کا بل بن گیا، رقم پوری ادا ہے`, 'Your bill, fully paid', billLines(sale)],
   'bill-changed': ({ sale, old }, name) => [`${name} آپ کے بل میں تبدیلی ہوئی ہے`, 'Your bill was changed', [`پہلے بل:  ${formatCurrency(old.total)}`, ...billLines(sale)]],
@@ -71,7 +83,7 @@ const NEWS = {
     ...(entry.itemName ? [`آئٹم:  ${entry.itemName}`] : []),
     `تعداد:  ${entry.quantity}`,
     `رقم:  *${formatCurrency(entry.amount)}*`,
-    entry.refundType === 'cash' ? 'رقم نقد واپس کر دی گئی / Refunded in cash' : 'رقم کھاتے سے کم کر دی گئی / Taken off your account',
+    refundLine(entry.refundType),
     ...(entry.saleNumber ? [`بل نمبر:  #${entry.saleNumber}`] : []),
   ]],
   'cheque-received': ({ cheque }, name) => [`${name} سے چیک وصول ہوا`, 'Cheque received', [...chequeLines(cheque), 'چیک کلیئر ہونے پر رقم کھاتے سے کم ہوگی', 'Your balance goes down when the cheque clears']],

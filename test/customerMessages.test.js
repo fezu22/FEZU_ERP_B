@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import test from 'node:test'
-import { createEmptyDatabase, runDatabaseCommand } from '../src/domain/businessLogic.js'
+import { calculateAccountLedger, calculateBusinessTotals, createEmptyDatabase, financialPeriodDatabase, runDatabaseCommand, validateBackup } from '../src/domain/businessLogic.js'
 import { customerNews, khataEntries } from '../src/domain/whatsappEvents.js'
 import { buildMessage, sendCustomerWhatsAppNotification, setUrduFonts } from '../src/whatsapp/notify.js'
 import { mutate } from '../src/routes/helpers.js'
@@ -63,6 +63,32 @@ test('Bills: paid in full, new customer, changed, moved to another customer', ()
   assert.deepEqual(run('update-sale-bill', { saleId: sale.id, items: [{ ...line, quantity: 4 }] }).kinds, ['a:bill-changed+pdf'])
   assert.deepEqual(run('update-sale-bill', { saleId: sale.id, items: [{ ...line, quantity: 4 }], customerAddress: 'Mingora' }).kinds, [])
   assert.deepEqual(run('update-sale-bill', { saleId: sale.id, customerId: 'b', customer: 'Bilal', items: [{ ...line, quantity: 4 }] }).kinds, ['a:bill-removed+pdf', 'b:sale+pdf'])
+})
+
+test('A bill can be only a return, or a return larger than the new goods', () => {
+  const back = (amount) => ({ bulkItem: true, isReturn: true, quantity: 2, returnQuantity: 2, amount })
+  const run = story()
+  const check = ({ after }, id, balance) => {
+    const ledger = calculateAccountLedger(after, 'customer', id)
+    assert.deepEqual([ledger.calculatedBalance, ledger.storedBalance], [balance, balance])
+    assert.doesNotThrow(() => validateBackup(JSON.parse(JSON.stringify(after))))
+  }
+  const only = run('create-sale', { customerId: 'a', items: [back(200)] })
+  assert.deepEqual([only.record.total, only.record.due, only.record.refund, only.record.refundType], [-200, 0, 200, 'khata'])
+  assert.deepEqual(only.kinds, ['a:sale+pdf'])
+  assert.match(buildMessage(only.news[0]), /Return received[^]*Taken off your account[^]*Rs\. 300/)
+  check(only, 'a', 300)
+  check(run('create-sale', { customerId: 'a', items: [suits(1), back(500)], refundType: 'khata' }), 'a', -100)
+  const cash = run('create-sale', { customerId: 'a', items: [suits(1), back(150)], refundType: 'cash' })
+  assert.deepEqual(cash.kinds, ['a:sale'])
+  assert.deepEqual([cash.after.payments[0].type, cash.after.payments[0].amount], ['customer-refund', 50])
+  check(cash, 'a', -100)
+  assert.equal(calculateBusinessTotals(cash.after).netSales, -650)
+  const day = cash.record.date
+  assert.equal(calculateBusinessTotals(financialPeriodDatabase(cash.after, day, day)).netSales, -650)
+  assert.equal(run('create-sale', { items: [back(80)] }).record.refundType, 'cash')
+  assert.throws(() => run('create-sale', { items: [back(80)], refundType: 'khata' }), /customer name/)
+  assert.throws(() => run('create-sale', { customerId: 'a', items: [back(80)], payments: { cash: 10 } }), /cannot exceed/)
 })
 
 test('Held orders send the same bill message', () => {

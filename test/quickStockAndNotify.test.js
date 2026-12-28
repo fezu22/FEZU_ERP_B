@@ -37,7 +37,6 @@ test('Suits returned as a total come off the bill without touching stock', () =>
   const period = financialPeriodDatabase(next, record.date, record.date)
   assert.equal(calculateBusinessTotals(period).netSales, 6000)
   assert.doesNotThrow(() => validateBackup(JSON.parse(JSON.stringify(next))))
-  assert.throws(() => createSale(database, { customerId: 'a', items: [bulk(1, 500), back] }), /Returns cannot exceed/)
   assert.throws(() => createSale(database, { customerId: 'a', items: [bulk(10), { ...back, amount: 0 }] }), /total amount of the returned/)
 })
 

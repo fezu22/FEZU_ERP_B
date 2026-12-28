@@ -257,9 +257,15 @@ export function createSale(original, originalInput) {
   if (discount > subtotal) throw new Error('Discount cannot exceed the subtotal.')
   const returnTotal = returnItems.reduce((sum, item) => sum + item.amount, 0) - bulkReturns.reduce((sum, item) => sum + item.lineTotal, 0) + oldReturns.reduce((sum, item) => sum + item.amount, 0)
   const total = money(subtotal - discount - returnTotal)
-  if (total < 0) throw new Error('Returns cannot exceed the new sale total. Process a cash or khata refund from Customer returns instead.')
-  const split = validateSplits(total, input.payments)
-  if (split.cash + split.bank + split.cheque > total + 0.005) throw new Error('Combined cash, bank and cheque payments cannot exceed the bill total.')
+  // Goods worth more than the bill came back, or nothing new was bought: the shop owes the customer
+  // the difference, on the khata or in cash. The bill then has a total below zero.
+  const refund = Math.max(0, -total)
+  const refundType = refund > 0 ? input.refundType || (input.customerId ? 'khata' : 'cash') : ''
+  if (refund > 0 && !['cash', 'khata'].includes(refundType)) throw new Error('Refund type must be cash or khata.')
+  if (refundType === 'khata' && !input.customerId) throw new Error('Enter the customer name to put the refund on the khata, or choose a cash refund.')
+  const payable = Math.max(0, total)
+  const split = validateSplits(payable, input.payments)
+  if (split.cash + split.bank + split.cheque > payable + 0.005) throw new Error('Combined cash, bank and cheque payments cannot exceed the bill total.')
   if (split.credit > 0 && !input.customerId) throw new Error('Enter the customer name before saving a bill with an unpaid balance.')
   const bankDetails = split.bank > 0 ? {
     bankName: String(input.bankDetails?.bankName || '').trim(),
@@ -290,6 +296,7 @@ export function createSale(original, originalInput) {
     bankDetails,
     paid: split.cash + split.bank,
     due: split.credit,
+    ...(refund > 0 ? { refund, refundType } : {}),
     paymentDue: input.paymentDue || '',
     status: split.credit > 0 ? 'credit' : 'paid',
   })
@@ -322,8 +329,10 @@ export function createSale(original, originalInput) {
   }
   let customers = database.customers
   if (sale.customerId && split.credit > 0) customers = updateBalance(customers, sale.customerId, split.credit)
+  if (refundType === 'khata') customers = updateBalance(customers, sale.customerId, -refund)
   let next = { ...database, products, customers, sales: [sale, ...database.sales], returns: [...returnRecords, ...database.returns], stockMovements }
   if (split.cash > 0) next = { ...next, payments: addPayment(next, { type: 'customer-payment', method: 'cash', amount: split.cash, customerId: sale.customerId, referenceId: sale.id, date: sale.date }) }
+  if (refundType === 'cash') next = { ...next, payments: addPayment(next, { type: 'customer-refund', method: 'cash', amount: refund, customerId: sale.customerId, referenceId: sale.id, date: sale.date }) }
   if (split.bank > 0) next = { ...next, payments: addPayment(next, { type: 'customer-payment', method: 'bank', amount: split.bank, bankDetails, customerId: sale.customerId, referenceId: sale.id, date: sale.date }) }
   if (split.cheque > 0) {
     const rows = chequeRows.length ? chequeRows : [{ ...input.cheque, amount: split.cheque }]
@@ -1186,9 +1195,9 @@ export function calculateAccountLedger(database, accountType, accountId) {
   const entries = [
     ...(Number(account.openingBalance || 0) ? [{ id: `opening-${account.id}`, date: account.createdAt?.slice(0, 10) || '', title: 'Opening balance', amount: Math.abs(Number(account.openingBalance)), direction: Number(account.openingBalance) < 0 ? 'credit' : 'debit' }] : []),
     ...(isCustomer
-      ? database.sales.filter((sale) => sale.customerId === account.id).map((sale) => ({ id: sale.id, date: sale.date, title: `Sale ${sale.number || ''}`.trim(), amount: Number(sale.total || 0), direction: 'debit' }))
+      ? database.sales.filter((sale) => sale.customerId === account.id).map((sale) => ({ id: sale.id, date: sale.date, title: `${Number(sale.total) < 0 ? 'Return' : 'Sale'} ${sale.number || ''}`.trim(), amount: Math.abs(Number(sale.total || 0)), direction: Number(sale.total) < 0 ? 'credit' : 'debit' }))
       : database.purchases.filter((purchase) => purchase.supplierId === account.id).map((purchase) => ({ id: purchase.id, date: purchase.date, title: `Stock purchase · ${receivingLabel(purchase)}`, batchNumber: receivingLabel(purchase), amount: Number(purchase.total || 0), direction: 'debit' }))),
-    ...database.payments.filter((payment) => payment[isCustomer ? 'customerId' : 'supplierId'] === account.id).map((payment) => ({ id: payment.id, date: payment.date, title: `${payment.method} ${payment.type === 'cheque-reversal' ? 'returned' : 'payment'}`, amount: Number(payment.amount || 0), direction: payment.type === 'cheque-reversal' ? 'debit' : payment.type === 'customer-refund' ? 'memo' : 'credit' })),
+    ...database.payments.filter((payment) => payment[isCustomer ? 'customerId' : 'supplierId'] === account.id).map((payment) => ({ id: payment.id, date: payment.date, title: `${payment.method} ${payment.type === 'cheque-reversal' ? 'returned' : 'payment'}`, amount: Number(payment.amount || 0), direction: payment.type === 'cheque-reversal' ? 'debit' : payment.type === 'customer-refund' ? (database.sales.some((sale) => sale.id === payment.referenceId) ? 'debit' : 'memo') : 'credit' })),
     ...(isCustomer ? database.accountAdjustments.filter((entry) => entry.customerId === account.id).map((entry) => ({ id: entry.id, date: entry.date, title: entry.direction === 'debit' ? 'Balance increased' : 'Balance reduced', reason: entry.reason, note: entry.reason, amount: Number(entry.amount || 0), direction: entry.direction })) : []),
     ...(isCustomer
       ? database.returns.filter((entry) => entry.customerId === account.id && entry.refundType !== 'sale-adjustment').map((entry) => ({ id: entry.id, date: entry.date, title: entry.refundType === 'cash' ? `Cash refund · ${entry.itemName}` : `Khata return · ${entry.itemName}`, amount: Number(entry.amount || 0), direction: entry.refundType === 'cash' ? 'memo' : 'credit' }))

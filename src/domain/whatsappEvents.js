@@ -64,6 +64,7 @@ export function khataEntries(customer, database) {
   for (const sale of sales) {
     const unpaid = Number(sale.total || 0) - Number(sale.paid || sale.amountPaid || 0)
     if (unpaid > 0) push(sale, 'Sale (credit)', sale.number, unpaid, 0)
+    else if (sale.refundType === 'khata') push(sale, 'Return', sale.number, 0, Number(sale.refund || 0))
   }
   for (const payment of own(database.payments)) {
     const amount = Number(payment.amount || 0)

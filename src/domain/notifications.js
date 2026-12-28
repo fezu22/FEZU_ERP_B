@@ -3,7 +3,7 @@ import { activeUsers, hasPermission } from '../models/User.js'
 import { getSnapshot } from '../store/snapshotStore.js'
 
 const events = {
-  'create-sale': (record) => ({ title: `Sale ${record.number} recorded`, message: `${record.customer || 'Walk-in customer'} · Rs. ${Number(record.total || 0).toLocaleString()}`, category: 'sales', permission: 'sales', relatedType: 'sale', relatedId: record.id }),
+  'create-sale': (record) => ({ title: `${record.refund ? 'Return' : 'Sale'} ${record.number} recorded`, message: `${record.customer || 'Walk-in customer'} · Rs. ${Number(record.refund || record.total || 0).toLocaleString()}`, category: 'sales', permission: 'sales', relatedType: 'sale', relatedId: record.id }),
   'receive-purchase': (record) => ({ title: 'New stock received', message: `${record.supplier || 'Supplier'} · ${record.batchNumber || 'Purchase'} · Rs. ${Number(record.total || 0).toLocaleString()}`, category: 'stock', permission: 'stock', relatedType: 'purchase', relatedId: record.id }),
   'customer-return': (record) => ({ title: 'Customer return processed', message: `${record.itemName || 'Item'} · ${record.quantity} returned`, category: 'sales', permission: 'returns', relatedType: 'return', relatedId: record.id }),
   'supplier-return': (record) => ({ title: 'Supplier return processed', message: `${record.itemName || 'Item'} · ${record.quantity} returned`, category: 'stock', permission: 'stock', relatedType: 'supplier-return', relatedId: record.id }),
