@@ -103,6 +103,37 @@ test('A cheque given with a delivery can be paid in cash without paying the supp
   ledgerMatches(state, 'supplier', 's1')
 })
 
+test('Cheques of one book given to a supplier lower the balance at once and come back if unpaid', () => {
+  const state = { db: start() }
+  state.db.suppliers[0].balance = state.db.suppliers[0].openingBalance = 1000
+  const input = { partyId: 's1', bank: 'HBL', issued: '2026-12-30', idempotencyKey: 'k', cheques: [['098', '2027-01-05'], ['099', '2027-01-12'], ['100', '2027-01-19']].map(([number, date]) => ({ number, date, amount: 100 })) }
+  const owed = () => { ledgerMatches(state, 'supplier', 's1'); return state.db.suppliers[0].balance }
+  const series = run(state, 'create-cheque-series', input)
+  assert.deepEqual([series.count, series.firstNumber, series.lastNumber, series.amount, owed()], [3, '098', '100', 300, 700])
+  run(state, 'create-cheque-series', input)
+  assert.equal(state.db.cheques.length, 3)
+  assert.throws(() => run(state, 'create-cheque-series', { ...input, idempotencyKey: 'z' }), /already recorded/)
+  assert.throws(() => run(state, 'create-cheque-series', { ...input, idempotencyKey: '', cheques: [{ number: '5', amount: 5, date: '' }] }), /cash date/)
+  const id = (number) => state.db.cheques.find((entry) => entry.number === number).id
+  run(state, 'cheque-status', { chequeId: id('098'), status: 'Cleared' })
+  assert.equal(owed(), 700, 'clearing does not take it off twice')
+  run(state, 'cheque-status', { chequeId: id('099'), status: 'Bounced' })
+  assert.equal(owed(), 800)
+  assert.throws(() => run(state, 'delete-cheque-series', { seriesId: series.id }), /no longer pending/)
+  run(state, 'cheque-status', { chequeId: id('100'), status: 'Paid by other method', settlementAmount: 40, paymentMethod: 'cash' })
+  assert.equal(owed(), 800)
+  run(state, 'cheque-replace', { chequeId: id('100'), number: '200', bank: 'HBL', expectedClearanceDate: '2027-02-01' })
+  assert.equal(owed(), 800)
+  run(state, 'delete-cheque', { chequeId: id('200') })
+  assert.equal(owed(), 860, 'only the 40 paid in cash stays paid')
+  run(state, 'cheque-status', { chequeId: id('098'), status: 'Returned' })
+  assert.equal(owed(), 960)
+  const second = run(state, 'create-cheque-series', { ...input, idempotencyKey: 'n', bank: 'UBL' })
+  assert.equal(owed(), 660)
+  run(state, 'delete-cheque-series', { seriesId: second.id })
+  assert.equal(owed(), 960)
+})
+
 test('A delivery can be corrected and added to', () => {
   const state = { db: start() }
   const purchase = run(state, 'receive-purchase', { supplierId: 's1', items: [{ name: 'Silk', code: 'S1', quantity: 10, unitCost: 10 }], payments: { cash: 30 } })

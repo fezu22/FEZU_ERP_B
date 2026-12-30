@@ -722,6 +722,8 @@ export function runDatabaseCommand(database, command, input = {}, context = {}) 
     case 'create-claim': return createClaim(database, input)
     case 'claim-status': return updateClaimStatus(database, input.claimId, input.status, input.resolution)
     case 'claim-update': return updateClaimDetails(database, input)
+    case 'create-cheque-series': return createChequeSeries(database, input, context.actor)
+    case 'delete-cheque-series': return deleteChequeSeries(database, input, context.actor)
     case 'create-cheque': return createManualCheque(database, input, context.actor)
     case 'partial-deliver-held-order': {
       return partialDeliverHeldOrder(database, { ...input, date: businessDate, branchId })
@@ -886,7 +888,9 @@ export function updateChequeStatus(database, chequeId, status, options = {}) {
     if (cheque.partyType === 'supplier' && cheque.partyId) next = { ...next, suppliers: updateBalance(next.suppliers, cheque.partyId, -remaining) }
     next = { ...next, cheques: next.cheques.map((entry) => entry.id === chequeId ? { ...entry, appliedToBalance: true } : entry), payments: addPayment(next, { type: cheque.partyType === 'customer' ? 'customer-payment' : 'supplier-payment', method: 'cheque-cleared', amount: remaining, customerId: cheque.partyType === 'customer' ? cheque.partyId : undefined, supplierId: cheque.partyType === 'supplier' ? cheque.partyId : undefined, referenceId: cheque.referenceId, date: dateOf() }) }
   }
-  if (bounced && cheque.status === 'Cleared' && cheque.appliedToBalance) {
+  // A cheque already taken off the balance puts its money back when it is not paid after all,
+  // whether it had cleared or was still waiting.
+  if ((bounced || status === 'Cancelled') && cheque.appliedToBalance && remaining > 0) {
     if (cheque.partyType === 'customer' && cheque.partyId) next = { ...next, customers: updateBalance(next.customers, cheque.partyId, remaining) }
     if (cheque.partyType === 'supplier' && cheque.partyId) next = { ...next, suppliers: updateBalance(next.suppliers, cheque.partyId, remaining) }
     next = { ...next, cheques: next.cheques.map((entry) => entry.id === chequeId ? { ...entry, appliedToBalance: false } : entry), payments: addPayment(next, { type: 'cheque-reversal', method: 'cheque-returned', amount: remaining, customerId: cheque.partyType === 'customer' ? cheque.partyId : undefined, supplierId: cheque.partyType === 'supplier' ? cheque.partyId : undefined, referenceId: cheque.referenceId, date: dateOf() }) }
@@ -1330,6 +1334,59 @@ export function createManualCheque(database, input, actor = null) {
   })
   const next = { ...database, cheques: [cheque, ...database.cheques], auditHistory: addAudit(database, 'cheque', cheque.id, `Manual ${direction} cheque recorded`) }
   return { database: next, record: cheque }
+}
+
+// Several cheques from one cheque book given to a supplier at once, each with its own number,
+// date and amount. The supplier's balance falls as soon as they are handed over; a cheque that
+// bounces or is cancelled later puts its amount back.
+export function createChequeSeries(database, input, actor = null) {
+  const idempotencyKey = String(input.idempotencyKey || '')
+  const saved = idempotencyKey && database.cheques.filter((entry) => entry.seriesKey === idempotencyKey)
+  if (saved?.length) return { database, record: seriesRecord(saved) }
+  const supplier = database.suppliers.find((entry) => entry.id === input.partyId)
+  if (!supplier) throw new Error('The supplier account could not be found.')
+  const rows = Array.isArray(input.cheques) ? input.cheques : []
+  if (!rows.length || rows.length > 100) throw new Error('Enter between 1 and 100 cheques.')
+  const bank = String(input.bank || '').trim()
+  if (!bank) throw new Error('Enter the bank of the cheques.')
+  const issued = dateOf(input.issued)
+  const seriesId = makeId('cheque-series')
+  const keyOf = (number, name) => `${String(number).trim().toLowerCase()}|${String(name || '').trim().toLowerCase()}`
+  const used = new Set(database.cheques.filter((entry) => entry.direction === 'given' && entry.number && entry.status !== 'Cancelled').map((entry) => keyOf(entry.number, entry.bank)))
+  const payments = []
+  const cheques = rows.map((row) => {
+    const number = String(row.number || '').trim()
+    if (!number) throw new Error('Every cheque needs a number.')
+    if (used.has(keyOf(number, bank))) throw new Error(`Cheque ${number} of ${bank} is already recorded.`)
+    used.add(keyOf(number, bank))
+    const amount = money(amountOf(row.amount))
+    if (!(amount > 0)) throw new Error('Cheque amount must be greater than zero.')
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(row.date || '')) || Number.isNaN(Date.parse(`${row.date}T00:00:00Z`))) throw new Error('Choose a cash date for every cheque.')
+    const cheque = record('cheque', { direction: 'given', partyType: 'supplier', partyId: supplier.id, party: supplier.name, amount, number, bank, issued, dueDate: row.date, expectedClearanceDate: row.date, notes: '', sourceType: 'series', seriesId, ...(idempotencyKey ? { seriesKey: idempotencyKey } : {}), appliedToBalance: true, status: 'Pending', createdById: String(actor?._id || ''), createdByName: actor?.name || '' })
+    cheque.referenceId = cheque.id
+    payments.push(record('payment', { type: 'supplier-payment', accountType: 'supplier', method: 'cheque', amount, supplierId: supplier.id, referenceId: cheque.id, date: issued, note: `Cheque ${number} · ${bank}` }))
+    return cheque
+  })
+  const series = seriesRecord(cheques)
+  const next = {
+    ...database,
+    suppliers: updateBalance(database.suppliers, supplier.id, -series.amount),
+    payments: [...payments, ...database.payments],
+    cheques: [...cheques, ...database.cheques],
+    auditHistory: addAudit(database, 'cheque-series', seriesId, `${cheques.length} cheques worth Rs. ${series.amount} given to ${supplier.name}`),
+  }
+  return { database: next, record: series }
+}
+
+const seriesRecord = (cheques) => ({ id: cheques[0].seriesId, party: cheques[0].party, count: cheques.length, firstNumber: cheques[0].number, lastNumber: cheques.at(-1).number, amount: money(cheques.reduce((sum, entry) => sum + Number(entry.amount), 0)) })
+
+// Taking back a cheque from a series removes its payment, so the supplier is owed that money again.
+export function deleteChequeSeries(database, input, actor = null) {
+  const cheques = database.cheques.filter((entry) => entry.seriesId && entry.seriesId === input.seriesId)
+  if (!cheques.length) throw new Error('The cheques could not be found.')
+  if (cheques.some((entry) => entry.status !== 'Pending' || Number(entry.paidOutsideChequeAmount || 0) > 0)) throw new Error('Some of these cheques are no longer pending. Delete the pending ones one by one.')
+  const next = cheques.reduce((current, entry) => deleteCheque(current, { chequeId: entry.id }, actor).database, database)
+  return { database: next, record: seriesRecord(cheques) }
 }
 
 export function updateClaimDetails(database, input) {
@@ -1992,6 +2049,12 @@ export function deleteCheque(database, input, actor = null) {
   if (!cheque) throw new Error('Cheque could not be found.')
   if ((cheque.status || 'Pending') !== 'Pending') throw new Error('Only a pending cheque can be deleted.')
   if (Number(cheque.paidOutsideChequeAmount || 0) > 0) throw new Error('This cheque already has a payment and cannot be deleted.')
+  if (cheque.sourceType === 'series') {
+    const linked = database.payments.filter((entry) => entry.referenceId === cheque.referenceId && entry.type === 'supplier-payment' && entry.method === 'cheque')
+    const amount = money(linked.reduce((sum, entry) => sum + Number(entry.amount || 0), 0))
+    const removed = new Set(linked.map((entry) => entry.id))
+    return { database: { ...database, suppliers: updateBalance(database.suppliers, cheque.partyId, amount), payments: database.payments.filter((entry) => !removed.has(entry.id)), cheques: database.cheques.filter((entry) => entry.id !== cheque.id), auditHistory: chequeAudit(database, cheque, 'cheque-delete', `Cheque ${cheque.number || ''} of Rs. ${cheque.amount} deleted`, actor) }, record: cheque }
+  }
   if (cheque.appliedToBalance) throw new Error('This cheque was counted as payment for a delivery. Record its payment or replace it instead.')
   // The bill keeps its unpaid amount: a cheque only lowers the khata once it clears.
   const sales = cheque.sourceType === 'sale' ? database.sales.map((sale) => sale.id === cheque.referenceId ? { ...sale, payments: { ...sale.payments, cheque: Math.max(0, money(Number(sale.payments?.cheque || 0) - Number(cheque.amount || 0))) } } : sale) : database.sales

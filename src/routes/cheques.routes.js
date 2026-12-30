@@ -34,6 +34,8 @@ chequesRouter.get('/', (req, res) => {
 })
 
 chequesRouter.post('/', mutate('create-cheque'))
+chequesRouter.post('/series', mutate('create-cheque-series'))
+chequesRouter.delete('/series/:id', mutate('delete-cheque-series', { status: 200, input: (req) => ({ seriesId: req.params.id }) }))
 chequesRouter.patch('/:id/status', mutate('cheque-status', { status: 200, input: (req) => ({ ...req.body, chequeId: req.params.id }) }))
 chequesRouter.post('/:id/replace', mutate('cheque-replace', { input: (req) => ({ ...req.body, chequeId: req.params.id }) }))
 chequesRouter.post('/:id/settle-and-replace', mutate('cheque-settle-replace', { input: (req) => ({ ...req.body, chequeId: req.params.id }) }))
